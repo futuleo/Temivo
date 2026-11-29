@@ -86,4 +86,32 @@ describe('actual renderer close protection with injected lifecycle', () => {
     await workspace.flushDraftRecovery();
     expect(close()).not.toHaveBeenCalled();
   });
+
+  it.each(['reset', 'discard'] as const)('keeps newer %s fields copyable and guarded after an older empty acknowledgment', async (action) => {
+    const older = deferred<RecoverySnapshot>();
+    const saveDrafts = vi.fn<WorkspacePorts['saveDrafts']>(async (entries, revision) => ({ entries, revision: revision + 1 }));
+    const { workspace, close } = await setup(saveDrafts);
+    workspace.changeDraft('map', 'root', { ...workspace.getDraft('map', 'root')!.fields, text: 'Acknowledged B' });
+    await workspace.flushDraftRecovery();
+    saveDrafts.mockImplementationOnce(() => older.promise).mockRejectedValueOnce(new Error('Newer removal failed.'));
+    const remove = () => {
+      if (action === 'reset') workspace.resetDraft('map', 'root');
+      else workspace.discardDraft('map', 'root');
+    };
+    remove();
+    const pending = workspace.flushDraftRecovery();
+    workspace.selectNode('root');
+    workspace.changeDraft('map', 'root', { ...workspace.getDraft('map', 'root')!.fields, text: 'Newer C', instructions: 'Copy this context' });
+    remove();
+    older.resolve({ revision: 2, entries: [] });
+    expect(await pending).toBe(false);
+    expect(workspace.getSnapshot().recovery.retained[0]?.draft.fields).toMatchObject({
+      text: 'Newer C', instructions: 'Copy this context',
+    });
+    expect(close()).toHaveBeenCalledOnce();
+    await workspace.retryDraftRecovery();
+    expect(await workspace.flushDraftRecovery()).toBe(true);
+    expect(workspace.getSnapshot().recovery.retained).toEqual([]);
+    expect(close()).not.toHaveBeenCalled();
+  });
 });

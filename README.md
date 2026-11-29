@@ -213,6 +213,10 @@ Startup merges recovery without replacing newer typing. Recovered fields never a
 apply to saved maps; changed nodes require the existing explicit comparison/overwrite confirmation,
 and missing identities remain available for manual copying. Applied drafts leave recovery only
 after the library save succeeds; reset/discard checkpoint removals must also be acknowledged.
+Outstanding applied-but-unsaved drafts remain protected local intent during multiwindow
+reconciliation even after their recovery backup succeeds. Reload preserves the latest typed
+fields, including a return to the saved baseline, rather than reconstructing older applied text.
+Late acknowledgments retire only retained removals covered by the submitted intent version.
 Failures keep local editing available and offer **Retry draft backup**. Multiwindow checkpoint CAS
 conflicts reload/merge disjoint edits and require explicit field comparison for overlapping edits
 or removals; neither window silently overwrites the other's draft checkpoint.

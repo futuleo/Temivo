@@ -33,6 +33,25 @@ function setup(overrides: Partial<RecoveryPorts> = {}, initial: readonly Recover
 }
 
 describe('serialized node draft recovery queue using isolated ports', () => {
+  it('retains a newer removal when an older empty checkpoint acknowledges and the newer empty write fails', async () => {
+    const older = deferred<RecoverySnapshot>();
+    const { recovery, ports } = setup({
+      saveDrafts: vi.fn<RecoveryPorts['saveDrafts']>()
+        .mockImplementationOnce(() => older.promise)
+        .mockRejectedValueOnce(new Error('Newer removal failed.')),
+    }, [entry('Acknowledged B')]);
+    await recovery.initialize();
+    recovery.remove('map', 'map');
+    const task = recovery.flush();
+    expect(ports.saveDrafts).toHaveBeenLastCalledWith([], 0);
+    recovery.replace([entry('Newer C')]);
+    recovery.remove('map', 'map');
+    expect(recovery.getSnapshot().retained).toEqual([entry('Newer C')]);
+    older.resolve({ entries: [], revision: 1 });
+    expect(await task).toBe(false);
+    expect(ports.saveDrafts).toHaveBeenLastCalledWith([], 1);
+    expect(recovery.getSnapshot()).toMatchObject({ status: 'failed', retained: [entry('Newer C')] });
+  });
   it('durably acknowledges rapid edit/reset even when the final checkpoint matches the old empty base', async () => {
     const { recovery, ports } = setup();
     await recovery.initialize();

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  addMap, addNode, createMapLibrary, createTopicMap, editNode, linkMaps,
+  addMap, addNode, createMapLibrary, createTopicMap, editNode, linkMaps, removeNode,
 } from '@temivo/core';
 import type { GenerationChange, MapLibrary } from '@temivo/core';
 import { createNodeDraft, isDraftDirty, nodeFingerprint, projectNodes } from '../entities/map';
@@ -103,6 +103,80 @@ describe('renderer workspace with isolated injected ports', () => {
         ...draft, fields: { text, description: 'Recovered description', instructions: 'Recovered context', detail: 'detailed', depth: 'unfinished' },
       } };
     }
+
+    it('keeps acknowledged applied recovery protected when another window changes the same node and a disjoint draft triggers retry', async () => {
+      const storage = recoveryPorts();
+      const first = (await setup({
+        ...storage, save: async () => { throw new DesktopPortError('STORAGE_ERROR', 'Library save failed.'); },
+      })).workspace;
+      first.changeDraft('one', 'root', { ...first.getDraft('one', 'root')!.fields, text: 'Applied B' });
+      expect(await first.flushDraftRecovery()).toBe(true);
+      expect(first.applyDraft('one', 'root')).toBe(true);
+      expect(await first.save()).toBe(false);
+      const second = (await setup(storage)).workspace;
+      second.changeDraft('one', 'root', { ...second.getDraft('one', 'root')!.fields, text: 'Other window C' });
+      expect(await second.flushDraftRecovery()).toBe(true);
+      first.selectNode('manual');
+      first.changeDraft('one', 'manual', { ...first.getDraft('one', 'manual')!.fields, text: 'Disjoint X' });
+      expect(await first.flushDraftRecovery()).toBe(false);
+      await first.retryDraftRecovery();
+      await first.flushDraftRecovery();
+      expect(storage.snapshot().entries.find((item) => item.nodeId === 'root')?.draft.fields.text).toBe('Other window C');
+      expect(first.getSnapshot().recovery).toMatchObject({ status: 'conflict' });
+      expect(first.getSnapshot().recovery.conflicts[0]).toMatchObject({
+        local: { draft: { fields: { text: 'Applied B' } } },
+        stored: { draft: { fields: { text: 'Other window C' } } },
+      });
+      expect(first.getDraft('one', 'manual')?.fields.text).toBe('Disjoint X');
+      await first.reloadSaved();
+      expect(first.resolveDraftRecovery(first.getSnapshot().recovery.conflicts, 'stored')).toBe(true);
+      expect(await first.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries.find((item) => item.nodeId === 'root')?.draft.fields.text).toBe('Other window C');
+      expect(storage.snapshot().entries.find((item) => item.nodeId === 'manual')?.draft.fields.text).toBe('Disjoint X');
+      expect(first.getDraft('one', 'root')?.fields.text).toBe('Other window C');
+      expect(first.currentDocument()?.map.nodes[0]?.text).toBe('First world');
+    });
+
+    it('preserves the latest return-to-saved fields during reload after an applied library save failed', async () => {
+      const storage = recoveryPorts();
+      const { workspace } = await setup({
+        ...storage, save: async () => { throw new DesktopPortError('STORAGE_ERROR', 'Library save failed.'); },
+      });
+      const saved = workspace.getDraft('one', 'root')!;
+      workspace.changeDraft('one', 'root', { ...saved.fields, text: 'Applied B' });
+      workspace.applyDraft('one', 'root');
+      expect(await workspace.save()).toBe(false);
+      workspace.changeDraft('one', 'root', saved.fields);
+      expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(true);
+      await workspace.reloadSaved();
+      expect(workspace.getDraft('one', 'root')?.fields).toEqual(saved.fields);
+      expect(workspace.currentDocument()?.map.nodes[0]?.text).toBe(saved.fields.text);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries.some((item) => item.draft.fields.text === 'Applied B')).toBe(false);
+    });
+
+    it.each(['same-applied-content', 'changed-content', 'missing-node'] as const)(
+      'preserves returned-to-baseline typing when reload finds %s instead of that baseline', async (kind) => {
+        const storage = recoveryPorts();
+        const { workspace, ports } = await setup({
+          ...storage, save: async () => { throw new DesktopPortError('STORAGE_ERROR', 'Library save failed.'); },
+        });
+        const original = workspace.getDraft('one', 'root')!;
+        workspace.changeDraft('one', 'root', { ...original.fields, text: 'Applied B' });
+        workspace.applyDraft('one', 'root');
+        await workspace.save();
+        workspace.changeDraft('one', 'root', original.fields);
+        const remote = kind === 'missing-node' ? removeNode(fixture(), 'one', 'root')
+          : editNode(fixture(), 'one', 'root', { text: kind === 'same-applied-content' ? 'Applied B' : 'Remote D' });
+        vi.mocked(ports.load).mockResolvedValue({ library: remote, revision: 2 });
+        await workspace.reloadSaved();
+        expect(workspace.getDraft('one', 'root')?.fields).toEqual(original.fields);
+        expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(true);
+        expect(await workspace.flushDraftRecovery()).toBe(true);
+        expect(storage.snapshot().entries.find((item) => item.nodeId === 'root')?.draft.fields).toEqual(original.fields);
+        expect(workspace.getSnapshot().library).toBe(remote);
+      },
+    );
 
     it('retains the original durable baseline through multiple applies after failed library saves', async () => {
       const storage = recoveryPorts();

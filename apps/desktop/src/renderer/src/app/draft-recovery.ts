@@ -38,7 +38,8 @@ export class DraftRecovery {
   private base = new Map<string, RecoveryEntry>();
   private desired = new Map<string, RecoveryEntry>();
   private readonly touched = new Set<string>();
-  private readonly removals = new Map<string, RecoveryEntry>();
+  private readonly removals = new Map<string, { entry: RecoveryEntry; version: number }>();
+  private protectedKeys = new Set<string>();
   private revision: number | null = null;
   private version = 0;
   private acknowledgedVersion = 0;
@@ -59,7 +60,8 @@ export class DraftRecovery {
     this.notify(this.state);
   }
 
-  replace(entries: readonly RecoveryEntry[]): void {
+  replace(entries: readonly RecoveryEntry[], protectedKeys: readonly string[] = []): void {
+    this.protectedKeys = new Set(protectedKeys);
     const next = entriesMap(entries);
     for (const key of new Set([...this.desired.keys(), ...next.keys()])) {
       if (!equal(this.desired.get(key), next.get(key))) this.touched.add(key);
@@ -85,12 +87,12 @@ export class DraftRecovery {
     this.version += 1;
     const previous = this.desired.get(key);
     if (previous) {
-      this.removals.set(key, previous);
-      this.update({ retained: [...this.removals.values()] });
+      this.removals.set(key, { entry: previous, version: this.version });
+      this.update({ retained: [...this.removals.values()].map(({ entry }) => entry) });
     }
     const entries = new Map(this.desired);
     entries.delete(key);
-    this.replace([...entries.values()]);
+    this.replace([...entries.values()], [...this.protectedKeys]);
     if (this.revision !== null && this.state.status !== 'failed' && !this.state.conflicts.length) {
       this.update({ status: 'pending' });
       this.schedule();
@@ -129,9 +131,9 @@ export class DraftRecovery {
       const remote = entriesMap(snapshot.entries);
       const merged = new Map(remote);
       const conflicts: RecoveryConflict[] = [];
-      for (const key of new Set([...this.base.keys(), ...this.desired.keys(), ...this.touched])) {
+      for (const key of new Set([...this.base.keys(), ...this.desired.keys(), ...this.touched, ...this.protectedKeys])) {
         const local = this.desired.get(key);
-        if (!this.touched.has(key) && equal(local, this.base.get(key))) continue;
+        if (!this.touched.has(key) && !this.protectedKeys.has(key) && equal(local, this.base.get(key))) continue;
         const stored = remote.get(key);
         if (!equal(stored, local) && (this.revision === null
           ? stored !== undefined : !equal(stored, this.base.get(key)))) {
@@ -204,10 +206,11 @@ export class DraftRecovery {
         this.base = acknowledged;
         this.acknowledgedVersion = submittedVersion;
         if (submittedVersion === this.version) this.touched.clear();
-        for (const key of this.removals.keys()) {
-          if (!submitted.has(key) || equal(submitted.get(key), this.desired.get(key))) this.removals.delete(key);
+        for (const [key, removal] of this.removals) {
+          if (removal.version <= submittedVersion &&
+            (!submitted.has(key) || equal(submitted.get(key), this.desired.get(key)))) this.removals.delete(key);
         }
-        this.update({ retained: [...this.removals.values()] });
+        this.update({ retained: [...this.removals.values()].map(({ entry }) => entry) });
       } catch (error) {
         const conflict = error instanceof Error && 'code' in error && error.code === 'VERSION_CONFLICT';
         this.update({

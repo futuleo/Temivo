@@ -102,7 +102,8 @@ export class Workspace {
     for (const [key, entry] of entries) {
       if (!this.appliedDrafts.has(key)) drafts.set(key, entry);
     }
-    this.update({ drafts });
+    // Recovery already owns the merge; do not feed pending applied entries back behind it.
+    this.update({ drafts }, false);
   }
 
   private checkpointDrafts(): void {
@@ -115,7 +116,7 @@ export class Workspace {
         } } : entry);
       } else if (applied) entries.set(key, applied.entry);
     }
-    this.recovery.replace([...entries.values()]);
+    this.recovery.replace([...entries.values()], [...this.appliedDrafts.keys()]);
   }
 
   readonly retryDraftRecovery = (): Promise<boolean> => this.recovery.retry();
@@ -137,9 +138,9 @@ export class Workspace {
     return () => this.listeners.delete(listener);
   };
 
-  private update(patch: Partial<WorkspaceState>): void {
+  private update(patch: Partial<WorkspaceState>, checkpoint = true): void {
     this.state = { ...this.state, ...patch };
-    if (patch.drafts) this.checkpointDrafts();
+    if (checkpoint && patch.drafts) this.checkpointDrafts();
     for (const listener of this.listeners) listener();
   }
 
@@ -252,6 +253,10 @@ export class Workspace {
     try {
       const snapshot = await this.ports.load();
       const drafts = new Map(this.state.drafts);
+      const protectedDrafts = new Set([
+        ...this.appliedDrafts.keys(),
+        ...[...drafts].filter(([, entry]) => isDraftDirty(entry.draft)).map(([key]) => key),
+      ]);
       for (const [key, applied] of this.appliedDrafts) {
         const current = drafts.get(key) ?? applied.entry;
         drafts.set(key, { ...current, draft: {
@@ -264,8 +269,8 @@ export class Workspace {
           const key = draftKey(document.map.id, node.id);
           const draft = drafts.get(key);
           if (draft && isDraftDirty(draft.draft)) continue;
-          if (remote && nodeFingerprint(document, node.id) === nodeFingerprint(remote, node.id)) continue;
-          const local = createNodeDraft(document, node.id);
+          if (!protectedDrafts.has(key) && remote && nodeFingerprint(document, node.id) === nodeFingerprint(remote, node.id)) continue;
+          const local = draft && protectedDrafts.has(key) ? draft.draft : createNodeDraft(document, node.id);
           const original = remote?.map.nodes.some((item) => item.id === node.id) ? nodeFields(remote, node.id) : {
             text: '', description: '', instructions: '', detail: 'brief' as const, depth: '1',
           };
