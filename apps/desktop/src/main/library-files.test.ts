@@ -61,7 +61,33 @@ function png(options: { color?: number; filter?: number; raw?: Buffer; width?: n
   return `data:image/png;base64,${Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), ...chunks]).toString('base64')}`;
 }
 
+function highBitChunk(type: string, byteIndex: number | null): string {
+  const bytes = Buffer.from(png().split(',')[1]!, 'base64');
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const length = bytes.readUInt32BE(offset);
+    const end = offset + length + 12;
+    if (bytes.subarray(offset + 4, offset + 8).equals(Buffer.from(type))) {
+      for (let index = 0; index < 4; index += 1) {
+        if (byteIndex === null || byteIndex === index) bytes[offset + 4 + index] = bytes[offset + 4 + index]! | 0x80;
+      }
+      bytes.writeUInt32BE(crc(bytes.subarray(offset + 4, end - 4)), end - 4);
+      return `data:image/png;base64,${bytes.toString('base64')}`;
+    }
+    offset = end;
+  }
+  throw new Error('The PNG fixture chunk was not found.');
+}
+
 describe('fixed native file IPC', () => {
+  it.each(['IHDR', 'IDAT', 'IEND'])('rejects CRC-correct high-bit %s chunk names before save dialog/write', async (type) => {
+    for (const byteIndex of [null, 0, 1, 2, 3]) {
+      const { ports, save } = setup();
+      expect(await save({ kind: 'png', data: highBitChunk(type, byteIndex), width: 1, height: 1 }))
+        .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      expect(ports.save).not.toHaveBeenCalled();
+      expect(ports.write).not.toHaveBeenCalled();
+    }
+  });
   it('authorizes before inspecting hostile inputs, dialogs or file access', async () => {
     const { ports, open, save } = setup({}, vi.fn(() => false));
     const hostile = new Proxy({}, { get() { throw new Error('must not parse'); }, ownKeys() { throw new Error('must not inspect'); } });
@@ -183,6 +209,14 @@ describe('bounded native fixture IO', () => {
 });
 
 describe('actual bounded PNG validation', () => {
+  it.each(['IHDR', 'IDAT', 'IEND'])('rejects CRC-correct high-bit %s chunk names without lossy decoding', (type) => {
+    for (const byteIndex of [null, 0, 1, 2, 3]) {
+      const data = highBitChunk(type, byteIndex);
+      const bytes = Buffer.from(data.split(',')[1]!, 'base64');
+      if (type === 'IHDR' && byteIndex === null) expect(bytes.subarray(12, 16).toString('hex')).toBe('c9c8c4d2');
+      expect(() => decodeExportPng(data, 1, 1)).toThrow();
+    }
+  });
   it('validates signature, exact dimensions, CRC, decompression, channels and row filters', () => {
     expect(decodeExportPng(png(), 1, 1).length).toBeGreaterThan(60);
     expect(decodeExportPng(png({ color: 2, raw: Buffer.from([4, 255, 255, 255]) }), 1, 1).length).toBeGreaterThan(60);

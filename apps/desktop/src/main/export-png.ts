@@ -1,6 +1,8 @@
 import { inflateSync } from 'node:zlib';
 import { assertExportDimensions, PortableDataError } from '@temivo/core';
 
+const CHUNK_TYPES = { IHDR: 0x49484452, IDAT: 0x49444154, IEND: 0x49454e44 } as const;
+
 function crc(bytes: Uint8Array): number {
   let result = 0xffffffff;
   for (const byte of bytes) {
@@ -24,18 +26,18 @@ export function decodeExportPng(data: string, width: number, height: number): Ui
     const length = bytes.readUInt32BE(offset);
     const end = offset + 12 + length;
     if (end > bytes.length || length > 24_000_000) throw new PortableDataError();
-    const type = bytes.toString('ascii', offset + 4, offset + 8);
+    const type = bytes.readUInt32BE(offset + 4);
     const chunk = bytes.subarray(offset + 8, end - 4);
     if (crc(bytes.subarray(offset + 4, end - 4)) !== bytes.readUInt32BE(end - 4)) throw new PortableDataError();
-    if (type === 'IHDR' && offset === 8 && length === 13) {
+    if (type === CHUNK_TYPES.IHDR && offset === 8 && length === 13) {
       if (chunk.readUInt32BE(0) !== width || chunk.readUInt32BE(4) !== height ||
         chunk[8] !== 8 || (chunk[9] !== 2 && chunk[9] !== 6) ||
         chunk[10] !== 0 || chunk[11] !== 0 || chunk[12] !== 0) throw new PortableDataError();
       channels = chunk[9] === 6 ? 4 : 3;
-    } else if (type === 'IDAT' && channels && !ended) {
+    } else if (type === CHUNK_TYPES.IDAT && channels && !ended) {
       compressed.push(chunk);
       seenData = true;
-    } else if (type === 'IEND' && channels && seenData && length === 0 && end === bytes.length) ended = true;
+    } else if (type === CHUNK_TYPES.IEND && channels && seenData && length === 0 && end === bytes.length) ended = true;
     else throw new PortableDataError();
     offset = end;
   }
