@@ -1,6 +1,7 @@
 import { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
-import { isDraftDirty, nodeFingerprint, parentChoices } from '../entities/map';
+import { nodeFingerprint, parentChoices } from '../entities/map';
+import type { NodeDraft } from '../entities/map';
 import type { ProviderSettingsProps } from '../features/provider-settings';
 import { LibraryPage } from '../pages/library';
 import { WorldPage } from '../pages/world';
@@ -8,6 +9,7 @@ import { SettingsPage } from '../pages/settings';
 import { ConfirmDialog, Modal, NameDialog, Notice } from '../shared/ui';
 import { LibraryNav } from '../widgets/library-nav';
 import type { Workspace } from './workspace';
+import { isRecoverableDraft } from './workspace';
 import { protectWorkspaceClose } from './workspace-close';
 
 type Dialog =
@@ -15,6 +17,17 @@ type Dialog =
   | { kind: 'confirm'; title: string; body: ReactNode; confirmLabel: string; onConfirm: () => void }
   | { kind: 'create-map'; initialTopic: string; source?: { mapId: string; nodeId: string } }
   | { kind: 'memberships'; mapId: string };
+
+function DraftBaseline({ draft }: { draft: NodeDraft }) {
+  return <details>
+    <summary>Original baseline and comparison</summary>
+    <label className="field">Original node text<textarea readOnly value={draft.original.text} /></label>
+    <label className="field">Original description<textarea readOnly value={draft.original.description} /></label>
+    <label className="field">Original AI instructions<textarea readOnly value={draft.original.instructions} /></label>
+    <p className="help">Original depth: {draft.original.depth}; detail: {draft.original.detail}</p>
+    <label className="field">Comparison fingerprint<textarea readOnly value={draft.base} /></label>
+  </details>;
+}
 
 export function WorkspaceView({
   workspace,
@@ -29,7 +42,7 @@ export function WorkspaceView({
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationId = useId();
-  const drafts = [...state.drafts.values()].filter((entry) => isDraftDirty(entry.draft));
+  const drafts = [...state.drafts.values()].filter((entry) => isRecoverableDraft(entry, state));
   useEffect(() => {
     void workspace.initialize();
   }, [workspace]);
@@ -89,6 +102,7 @@ export function WorkspaceView({
               <label className="field">Previous description<textarea readOnly value={entry.draft.fields.description} /></label>
               <label className="field">Previous AI instructions<textarea readOnly value={entry.draft.fields.instructions} /></label>
               <p>Depth {entry.draft.fields.depth}; detail {entry.draft.fields.detail}</p>
+              <DraftBaseline draft={entry.draft} />
             </details>)}
             {state.recovery.conflicts.length > 0 && <div>
               {state.recovery.conflicts.map((conflict) => <article key={conflict.key} className="comparison">
@@ -158,7 +172,7 @@ export function WorkspaceView({
           {drafts.map((entry) => {
             const live = library.documents.find((item) => item.map.id === entry.mapId)?.map.nodes.some((item) => item.id === entry.nodeId);
             return <article key={JSON.stringify([entry.mapId, entry.nodeId])}><strong>{entry.draft.fields.text || 'Untitled draft'}</strong>
-              {live ? <div className="actions"><button type="button" onClick={() => { workspace.openWorld(entry.mapId); workspace.selectNode(entry.nodeId); }}>Continue editing</button></div> : <><p className="help">The original map or node is no longer present. Copy these fields before discarding this draft.</p><label className="field">Node text<textarea readOnly value={entry.draft.fields.text} /></label><label className="field">Description<textarea readOnly value={entry.draft.fields.description} /></label><label className="field">AI instructions<textarea readOnly value={entry.draft.fields.instructions} /></label><p className="help">Depth: {entry.draft.fields.depth}; detail: {entry.draft.fields.detail}</p></>}
+              {live ? <div className="actions"><button type="button" onClick={() => { workspace.openWorld(entry.mapId); workspace.selectNode(entry.nodeId); }}>Continue editing</button></div> : <><p className="help">The original map or node is no longer present. Copy these fields before discarding this draft.</p><label className="field">Node text<textarea readOnly value={entry.draft.fields.text} /></label><label className="field">Description<textarea readOnly value={entry.draft.fields.description} /></label><label className="field">AI instructions<textarea readOnly value={entry.draft.fields.instructions} /></label><p className="help">Depth: {entry.draft.fields.depth}; detail: {entry.draft.fields.detail}</p><DraftBaseline draft={entry.draft} /></>}
               <button type="button" className="danger-quiet" onClick={() => confirm('Discard this unapplied draft?', <p>This removes only the draft, not the saved node. This cannot be undone.</p>, 'Discard draft', () => {
                 if (live) workspace.resetDraft(entry.mapId, entry.nodeId);
                 else workspace.discardDraft(entry.mapId, entry.nodeId);

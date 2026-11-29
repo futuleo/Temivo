@@ -56,6 +56,7 @@ export interface WorkspaceState {
   readonly expandedNodes: ReadonlyMap<string, readonly string[]>;
   readonly expandedWorlds: readonly string[];
   readonly drafts: ReadonlyMap<string, DraftEntry>;
+  readonly orphanDraftKeys: ReadonlySet<string>;
   readonly proposals: ReadonlyMap<string, ProposalEntry>;
   readonly generation: GenerationRequest | null;
   readonly generationStatus: string | null;
@@ -64,6 +65,20 @@ export interface WorkspaceState {
 
 function draftKey(mapId: string, nodeId: string): string {
   return JSON.stringify([mapId, nodeId]);
+}
+
+function hasDraftSource(library: MapLibrary | null, entry: DraftEntry): boolean {
+  return library?.documents.find((document) => document.map.id === entry.mapId)
+    ?.map.nodes.some((node) => node.id === entry.nodeId) ?? false;
+}
+
+export function isRecoverableDraft(
+  entry: DraftEntry,
+  state: Pick<WorkspaceState, 'library' | 'orphanDraftKeys'>,
+): boolean {
+  // Losing the source can rebase protected fields to equality without discarding their intent.
+  return isDraftDirty(entry.draft) ||
+    (state.orphanDraftKeys.has(draftKey(entry.mapId, entry.nodeId)) && !hasDraftSource(state.library, entry));
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -75,7 +90,7 @@ export class Workspace {
     library: null, revision: null, loading: true, saving: false, dirty: false,
     storageConflict: false, error: null, saveError: null, page: 'library',
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
-    expandedWorlds: [], drafts: new Map(), proposals: new Map(), generation: null, generationStatus: null,
+    expandedWorlds: [], drafts: new Map(), orphanDraftKeys: new Set(), proposals: new Map(), generation: null, generationStatus: null,
     recovery: { status: 'loading', error: null, conflicts: [], retained: [] },
   };
   private readonly listeners = new Set<() => void>();
@@ -92,7 +107,7 @@ export class Workspace {
   private restoreDrafts(entries: ReadonlyMap<string, DraftEntry>): void {
     const drafts = new Map(this.state.drafts);
     for (const [key, entry] of drafts) {
-      if (isDraftDirty(entry.draft) && !entries.has(key) && !this.appliedDrafts.has(key)) {
+      if (isRecoverableDraft(entry, this.state) && !entries.has(key) && !this.appliedDrafts.has(key)) {
         const document = this.state.library?.documents.find((item) => item.map.id === entry.mapId);
         if (document?.map.nodes.some((node) => node.id === entry.nodeId)) {
           drafts.set(key, { ...entry, draft: createNodeDraft(document, entry.nodeId) });
@@ -103,20 +118,25 @@ export class Workspace {
       if (!this.appliedDrafts.has(key)) drafts.set(key, entry);
     }
     // Recovery already owns the merge; do not feed pending applied entries back behind it.
-    this.update({ drafts }, false);
+    this.update({
+      drafts,
+      orphanDraftKeys: new Set([...entries].filter(([, entry]) => !hasDraftSource(this.state.library, entry)).map(([key]) => key)),
+    }, false);
   }
 
   private checkpointDrafts(): void {
     const entries = new Map<string, DraftEntry>();
+    const protectedKeys = new Set(this.appliedDrafts.keys());
     for (const [key, entry] of this.state.drafts) {
       const applied = this.appliedDrafts.get(key);
-      if (isDraftDirty(entry.draft)) {
+      if (isRecoverableDraft(entry, this.state)) {
         entries.set(key, applied ? { ...entry, draft: {
           ...entry.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
         } } : entry);
+        if (!hasDraftSource(this.state.library, entry)) protectedKeys.add(key);
       } else if (applied) entries.set(key, applied.entry);
     }
-    this.recovery.replace([...entries.values()], [...this.appliedDrafts.keys()]);
+    this.recovery.replace([...entries.values()], [...protectedKeys]);
   }
 
   readonly retryDraftRecovery = (): Promise<boolean> => this.recovery.retry();
@@ -157,8 +177,12 @@ export class Workspace {
     this.update({ loading: true, error: null });
     try {
       const snapshot = await this.ports.load();
+      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+      for (const [key, entry] of this.state.drafts) {
+        if (hasDraftSource(snapshot.library, entry)) orphanDraftKeys.delete(key);
+      }
       this.update({
-        library: snapshot.library, revision: snapshot.revision, loading: false,
+        library: snapshot.library, orphanDraftKeys, revision: snapshot.revision, loading: false,
         generationStatus: snapshot.library.documents.some((document) => document.activeGeneration !== null)
           ? 'A previous generation did not finish in this session. Saved maps are unchanged; generate again when ready.'
           : null,
@@ -179,14 +203,17 @@ export class Workspace {
   private setLibrary(library: MapLibrary): void {
     const path = this.state.path ? reconcileNavigation(library, this.state.path) : null;
     const drafts = new Map(this.state.drafts);
+    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
     for (const [key, entry] of drafts) {
+      if (hasDraftSource(library, entry)) orphanDraftKeys.delete(key);
+      else if (isRecoverableDraft(entry, this.state) || this.appliedDrafts.has(key)) orphanDraftKeys.add(key);
       const document = library.documents.find((item) => item.map.id === entry.mapId);
       if (document?.map.nodes.some((node) => node.id === entry.nodeId) && !isDraftDirty(entry.draft)) {
         drafts.set(key, { ...entry, draft: createNodeDraft(document, entry.nodeId) });
       }
     }
     this.update({
-      library, path, dirty: true, drafts, error: null,
+      library, path, dirty: true, drafts, orphanDraftKeys, error: null,
       proposals: new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
       page: this.state.page === 'world' && !path ? 'library' : this.state.page,
       collectionId: library.collections.some((item) => item.id === this.state.collectionId) ? this.state.collectionId : null,
@@ -223,18 +250,19 @@ export class Workspace {
     try {
       const snapshot = await this.ports.save(library, revision);
       const drafts = new Map(this.state.drafts);
+      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
       for (const [key, applied] of submittedDrafts) {
         if (this.appliedDrafts.get(key) !== applied) continue;
-        if (!library.documents.find((document) => document.map.id === applied.entry.mapId)
-          ?.map.nodes.some((node) => node.id === applied.entry.nodeId)) {
+        if (!hasDraftSource(library, applied.entry)) {
+          orphanDraftKeys.add(key);
           const current = drafts.get(key) ?? applied.entry;
           drafts.set(key, { ...current, draft: {
             ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
           } });
-        }
+        } else orphanDraftKeys.delete(key);
         this.appliedDrafts.delete(key);
       }
-      this.update({ drafts, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
+      this.update({ drafts, orphanDraftKeys, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
       return true;
     } catch (error) {
       this.update({
@@ -253,9 +281,10 @@ export class Workspace {
     try {
       const snapshot = await this.ports.load();
       const drafts = new Map(this.state.drafts);
+      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
       const protectedDrafts = new Set([
         ...this.appliedDrafts.keys(),
-        ...[...drafts].filter(([, entry]) => isDraftDirty(entry.draft)).map(([key]) => key),
+        ...[...drafts].filter(([, entry]) => isRecoverableDraft(entry, this.state)).map(([key]) => key),
       ]);
       for (const [key, applied] of this.appliedDrafts) {
         const current = drafts.get(key) ?? applied.entry;
@@ -263,12 +292,16 @@ export class Workspace {
           ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
         } });
       }
+      for (const key of protectedDrafts) {
+        const entry = drafts.get(key);
+        if (entry && !hasDraftSource(snapshot.library, entry)) orphanDraftKeys.add(key);
+      }
       for (const document of this.state.library?.documents ?? []) {
         const remote = snapshot.library.documents.find((item) => item.map.id === document.map.id);
         for (const node of document.map.nodes) {
           const key = draftKey(document.map.id, node.id);
           const draft = drafts.get(key);
-          if (draft && isDraftDirty(draft.draft)) continue;
+          if (draft && isRecoverableDraft(draft, { library: snapshot.library, orphanDraftKeys })) continue;
           if (!protectedDrafts.has(key) && remote && nodeFingerprint(document, node.id) === nodeFingerprint(remote, node.id)) continue;
           const local = draft && protectedDrafts.has(key) ? draft.draft : createNodeDraft(document, node.id);
           const original = remote?.map.nodes.some((item) => item.id === node.id) ? nodeFields(remote, node.id) : {
@@ -278,7 +311,7 @@ export class Workspace {
         }
       }
       this.appliedDrafts.clear();
-      this.update({ drafts, proposals: new Map(), generationStatus: null });
+      this.update({ drafts, orphanDraftKeys, proposals: new Map(), generationStatus: null });
       this.setLibrary(snapshot.library);
       this.update({ revision: snapshot.revision, loading: false, dirty: false, storageConflict: false, saveError: null });
     } catch (error) {
@@ -382,7 +415,9 @@ export class Workspace {
     if (!document?.map.nodes.some((node) => node.id === nodeId)) return;
     const key = draftKey(mapId, nodeId);
     this.recovery.remove(mapId, nodeId);
-    this.update({ drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) }) });
+    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+    orphanDraftKeys.delete(key);
+    this.update({ drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) }), orphanDraftKeys });
   }
 
   discardDraft(mapId: string, nodeId: string): void {
@@ -392,8 +427,11 @@ export class Workspace {
     }
     this.recovery.remove(mapId, nodeId);
     const drafts = new Map(this.state.drafts);
-    drafts.delete(draftKey(mapId, nodeId));
-    this.update({ drafts });
+    const key = draftKey(mapId, nodeId);
+    drafts.delete(key);
+    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+    orphanDraftKeys.delete(key);
+    this.update({ drafts, orphanDraftKeys });
   }
 
   applyDraft(mapId: string, nodeId: string, overwrite = false): boolean {

@@ -85,6 +85,20 @@ describe('independent node draft checkpoint in fresh isolated SQLite fixtures', 
     expect(db.prepare('PRAGMA journal_mode').get()?.['journal_mode']).toBe('wal');
   });
 
+  it('reopens baseline-equal orphan intent without filtering or rewriting its fields or fingerprint', async () => {
+    const { path, store } = fixture();
+    const initial = entry('__proto__');
+    const orphan = { ...initial, draft: { ...initial.draft, fields: initial.draft.original } };
+    expect(await store.save([orphan], 0)).toEqual({ revision: 1, entries: [orphan] });
+    store.close();
+    const reopened = new DraftRecoveryStore(path);
+    cleanup.push(() => reopened.close());
+    expect(await reopened.load()).toEqual({ revision: 1, entries: [orphan] });
+    expect(await reopened.save([], 1)).toEqual({ revision: 2, entries: [] });
+    reopened.close();
+    expect(await reopened.load()).toEqual({ revision: 2, entries: [] });
+  });
+
   it.each(['constructor', '__proto__', 'toString'])('preserves opaque identity %s', async (id) => {
     const { store } = fixture();
     expect((await store.save([entry(id)], 0)).entries).toEqual([entry(id)]);

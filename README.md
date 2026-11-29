@@ -216,6 +216,11 @@ after the library save succeeds; reset/discard checkpoint removals must also be 
 Outstanding applied-but-unsaved drafts remain protected local intent during multiwindow
 reconciliation even after their recovery backup succeeds. Reload preserves the latest typed
 fields, including a return to the saved baseline, rather than reconstructing older applied text.
+Formerly dirty or pending-applied drafts whose source is deleted keep explicit orphan recovery
+intent even when the latest fields equal their original baseline. Their fields, originals and
+comparison fingerprint remain copyable and checkpointed through reload/restart until an explicit
+discard is durably acknowledged. A local delete of an otherwise clean selected node does not
+create draft history.
 Late acknowledgments retire only retained removals covered by the submitted intent version.
 Failures keep local editing available and offer **Retry draft backup**. Multiwindow checkpoint CAS
 conflicts reload/merge disjoint edits and require explicit field comparison for overlapping edits

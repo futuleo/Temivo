@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  addMap, addNode, createMapLibrary, createTopicMap, editNode, linkMaps, removeNode,
+  addMap, addNode, createMapLibrary, createTopicMap, editNode, linkMaps, removeMap, removeNode,
 } from '@temivo/core';
 import type { GenerationChange, MapLibrary } from '@temivo/core';
 import { createNodeDraft, isDraftDirty, nodeFingerprint, projectNodes } from '../entities/map';
 import type { RecoveryEntry, RecoverySnapshot } from '../../../shared/desktop-api';
-import { DesktopPortError, Workspace } from './workspace';
+import { DesktopPortError, isRecoverableDraft, Workspace } from './workspace';
 import type { WorkspacePorts } from './workspace';
 
 function deferred<T>() {
@@ -171,7 +171,12 @@ describe('renderer workspace with isolated injected ports', () => {
         vi.mocked(ports.load).mockResolvedValue({ library: remote, revision: 2 });
         await workspace.reloadSaved();
         expect(workspace.getDraft('one', 'root')?.fields).toEqual(original.fields);
-        expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(true);
+        expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(kind !== 'missing-node');
+        expect(isRecoverableDraft(workspace.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, workspace.getSnapshot())).toBe(true);
+        if (kind === 'missing-node') {
+          expect(workspace.getDraft('one', 'root')?.original).toEqual(original.original);
+          expect(workspace.getDraft('one', 'root')?.base).toBe(original.base);
+        }
         expect(await workspace.flushDraftRecovery()).toBe(true);
         expect(storage.snapshot().entries.find((item) => item.nodeId === 'root')?.draft.fields).toEqual(original.fields);
         expect(workspace.getSnapshot().library).toBe(remote);
@@ -196,22 +201,136 @@ describe('renderer workspace with isolated injected ports', () => {
       expect(storage.snapshot().entries[0]?.draft.fields.text).toBe('Second apply');
     });
 
-    it('keeps an applied-but-unsaved draft recoverable when a later successful save deletes its source', async () => {
+    it.each([
+      ['applied-fields', 'map'], ['returned-to-baseline', 'map'],
+      ['applied-fields', 'node'], ['returned-to-baseline', 'node'],
+    ] as const)('keeps %s recoverable when a later successful save deletes its source %s', async (kind, source) => {
       const storage = recoveryPorts();
       const save = vi.fn<WorkspacePorts['save']>()
         .mockRejectedValueOnce(new DesktopPortError('STORAGE_ERROR', 'Failed map save.'))
         .mockImplementation(async (library, revision) => ({ library, revision: revision + 1 }));
       const { workspace } = await setup({ ...storage, save });
+      const original = workspace.getDraft('one', 'root')!;
       workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Never saved node text' });
       workspace.applyDraft('one', 'root');
       await workspace.save();
-      workspace.deleteMap('one');
+      if (kind === 'returned-to-baseline') workspace.changeDraft('one', 'root', original.fields);
+      const expected = kind === 'returned-to-baseline' ? original.fields : { ...original.fields, text: 'Never saved node text' };
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries[0]?.draft).toEqual({
+        fields: expected, original: original.original, base: original.base,
+      });
+      if (source === 'map') workspace.deleteMap('one');
+      else workspace.deleteNode('one', 'root');
       await workspace.save();
       expect(await workspace.flushDraftRecovery()).toBe(true);
-      expect(workspace.getSnapshot().library?.documents.some((document) => document.map.id === 'one')).toBe(false);
-      expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Never saved node text');
-      expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(true);
-      expect(storage.snapshot().entries[0]?.draft.fields.text).toBe('Never saved node text');
+      expect(workspace.getSnapshot().library?.documents.some((document) => document.map.id === 'one')).toBe(source === 'node');
+      expect(workspace.getSnapshot().library?.documents.find((document) => document.map.id === 'one')?.map.nodes.some((node) => node.id === 'root')).not.toBe(true);
+      expect(workspace.getDraft('one', 'root')?.fields).toEqual(expected);
+      expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(kind === 'applied-fields');
+      expect(isRecoverableDraft(workspace.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, workspace.getSnapshot())).toBe(true);
+      expect(storage.snapshot().entries[0]?.draft).toEqual({
+        fields: expected, original: original.original, base: original.base,
+      });
+      const reopened = (await setup(storage, workspace.getSnapshot().library!)).workspace;
+      expect(reopened.getDraft('one', 'root')).toEqual({
+        fields: expected, original: original.original, base: original.base,
+      });
+      expect(reopened.getSnapshot().library?.documents.some((document) => document.map.id === 'one')).toBe(source === 'node');
+      expect(reopened.getSnapshot().library?.documents.find((document) => document.map.id === 'one')?.map.nodes.some((node) => node.id === 'root')).not.toBe(true);
+      await reopened.reloadSaved();
+      expect(await reopened.flushDraftRecovery()).toBe(true);
+      expect(reopened.getDraft('one', 'root')).toEqual({
+        fields: expected, original: original.original, base: original.base,
+      });
+      expect(storage.snapshot().entries[0]?.draft.fields).toEqual(expected);
+    });
+
+    it.each(['map', 'node'] as const)('retains baseline-equal orphan intent after failed local %s deletion and reload of the missing source', async (source) => {
+      const storage = recoveryPorts();
+      const { workspace, ports } = await setup({
+        ...storage, save: async () => { throw new DesktopPortError('STORAGE_ERROR', 'Library write failed.'); },
+      });
+      const original = workspace.getDraft('one', 'root')!;
+      workspace.changeDraft('one', 'root', { ...original.fields, text: 'Applied B' });
+      workspace.applyDraft('one', 'root');
+      expect(await workspace.save()).toBe(false);
+      workspace.changeDraft('one', 'root', original.fields);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      if (source === 'map') workspace.deleteMap('one');
+      else workspace.deleteNode('one', 'root');
+      expect(await workspace.save()).toBe(false);
+      const remote = source === 'map' ? removeMap(fixture(), 'one') : removeNode(fixture(), 'one', 'root');
+      vi.mocked(ports.load).mockResolvedValue({ library: remote, revision: 2 });
+      await workspace.reloadSaved();
+      expect(workspace.getSnapshot().library).toBe(remote);
+      expect(workspace.getSnapshot().revision).toBe(2);
+      expect(workspace.getDraft('one', 'root')).toEqual(original);
+      expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(false);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries[0]?.draft).toEqual(original);
+      const reopened = (await setup(storage, remote)).workspace;
+      expect(reopened.getDraft('one', 'root')).toEqual(original);
+      expect(isRecoverableDraft(reopened.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, reopened.getSnapshot())).toBe(true);
+    });
+
+    it('does not turn an ordinary clean selected node deletion into recoverable deletion history', async () => {
+      const storage = recoveryPorts();
+      const { workspace } = await setup(storage);
+      workspace.deleteMap('one');
+      expect(await workspace.save()).toBe(true);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries).toEqual([]);
+      expect(isRecoverableDraft(workspace.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, workspace.getSnapshot())).toBe(false);
+      const reopened = (await setup(storage, workspace.getSnapshot().library!)).workspace;
+      expect(reopened.getDraft('one', 'root')).toBeUndefined();
+    });
+
+    it('requires explicit reconciliation of an acknowledged baseline-equal orphan changed by another window', async () => {
+      const original = createNodeDraft(fixture().documents[0]!, 'root');
+      const storage = recoveryPorts([{ mapId: 'one', nodeId: 'root', draft: original }]);
+      const library = removeMap(fixture(), 'one');
+      const first = (await setup(storage, library)).workspace;
+      const second = (await setup(storage, library)).workspace;
+      second.changeDraft('one', 'root', { ...original.fields, text: 'Other window C' });
+      expect(await second.flushDraftRecovery()).toBe(true);
+      first.changeDraft('two', 'root', { ...first.getDraft('two', 'root')!.fields, text: 'Disjoint X' });
+      expect(await first.flushDraftRecovery()).toBe(false);
+      await first.retryDraftRecovery();
+      expect(await first.flushDraftRecovery()).toBe(false);
+      expect(first.getSnapshot().recovery).toMatchObject({
+        status: 'conflict',
+        conflicts: [{ local: { draft: original }, stored: { draft: { fields: { text: 'Other window C' } } } }],
+      });
+      expect(first.getDraft('one', 'root')).toEqual(original);
+      expect(storage.snapshot().entries[0]?.draft.fields.text).toBe('Other window C');
+      expect(first.resolveDraftRecovery(first.getSnapshot().recovery.conflicts, 'stored')).toBe(true);
+      expect(await first.flushDraftRecovery()).toBe(true);
+      expect(first.getDraft('one', 'root')?.fields.text).toBe('Other window C');
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'two')?.draft.fields.text).toBe('Disjoint X');
+      expect(first.getSnapshot().library).toBe(library);
+    });
+
+    it('retains baseline-equal orphan intent when recovery arrives before the library', async () => {
+      const original = createNodeDraft(fixture().documents[0]!, 'root');
+      const storage = recoveryPorts([{ mapId: 'one', nodeId: 'root', draft: original }]);
+      const library = removeMap(fixture(), 'one');
+      const load = deferred<{ library: MapLibrary; revision: number }>();
+      const save = vi.fn<WorkspacePorts['save']>();
+      const workspace = new Workspace({
+        ...storage, load: () => load.promise, save,
+        generate: vi.fn(), cancel: vi.fn(), newId: () => 'unused',
+      });
+      const initial = workspace.initialize();
+      await vi.waitFor(() => expect(workspace.getDraft('one', 'root')).toEqual(original));
+      expect(workspace.getSnapshot().library).toBeNull();
+      load.resolve({ library, revision: 3 });
+      await initial;
+      workspace.openWorld('two');
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries[0]?.draft).toEqual(original);
+      expect(workspace.getSnapshot().revision).toBe(3);
+      expect(save).not.toHaveBeenCalled();
     });
 
     it('restores full fields and unchanged original baseline without applying stale or missing-node content', async () => {

@@ -1,9 +1,10 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { addNode, createMapLibrary, createTopicMap } from '@temivo/core';
+import { addNode, createMapLibrary, createTopicMap, editNode } from '@temivo/core';
 import { App } from './index';
 import { DesktopPortError, Workspace } from './workspace';
+import { protectWorkspaceClose } from './workspace-close';
 import type { WorkspacePorts } from './workspace';
 import { WorkspaceView } from './WorkspaceView';
 import type { DesktopApi, RecoveryEntry, RecoverySnapshot } from '../../../shared/desktop-api';
@@ -16,6 +17,84 @@ const settings: ProviderSettingsProps = {
 };
 
 describe('assembled application presentation without a DOM or running app', () => {
+  it('shows acknowledged baseline-equal orphan fields and comparison baseline after source deletion and reopen', async () => {
+    let library = editNode(createMapLibrary([createTopicMap('one', 'root', 'Original A')]), 'one', 'root', {
+      description: 'Original description A',
+      context: { instructions: 'Original instructions A', detail: 'detailed', depth: 7 },
+    });
+    let libraryRevision = 0;
+    let checkpoint: RecoverySnapshot = { revision: 0, entries: [] };
+    const ports: WorkspacePorts = {
+      load: async () => ({ library, revision: libraryRevision }),
+      save: vi.fn<WorkspacePorts['save']>()
+        .mockRejectedValueOnce(new DesktopPortError('STORAGE_ERROR', 'Library write failed.'))
+        .mockImplementation(async (next, expected) => {
+          expect(expected).toBe(libraryRevision);
+          library = next;
+          return { library, revision: ++libraryRevision };
+        }),
+      loadDrafts: async () => checkpoint,
+      saveDrafts: vi.fn<WorkspacePorts['saveDrafts']>(async (entries, revision) => {
+        expect(revision).toBe(checkpoint.revision);
+        checkpoint = { entries, revision: revision + 1 };
+        return checkpoint;
+      }),
+      generate: vi.fn(), cancel: vi.fn(), newId: () => 'unused',
+    };
+    const workspace = new Workspace(ports);
+    await workspace.initialize();
+    workspace.openWorld('one');
+    const original = workspace.getDraft('one', 'root')!;
+    workspace.changeDraft('one', 'root', { ...original.fields, text: 'Applied B' });
+    workspace.applyDraft('one', 'root');
+    expect(await workspace.save()).toBe(false);
+    workspace.changeDraft('one', 'root', original.fields);
+    expect(await workspace.flushDraftRecovery()).toBe(true);
+    workspace.deleteMap('one');
+    expect(await workspace.save()).toBe(true);
+    expect(await workspace.flushDraftRecovery()).toBe(true);
+    const reopened = new Workspace(ports);
+    await reopened.initialize();
+    const html = renderToStaticMarkup(createElement(WorkspaceView, { workspace: reopened, settings, aiReady: false }));
+    expect(html).toContain('Unapplied node drafts (1)');
+    for (const value of ['Original A', 'Original description A', 'Original instructions A', 'Depth: 7', 'detail: detailed', 'no longer present', 'Comparison fingerprint']) {
+      expect(html).toContain(value);
+    }
+    expect(reopened.getDraft('one', 'root')).toEqual(original);
+    expect(checkpoint.entries[0]?.draft).toEqual(original);
+    expect(library.documents).toEqual([]);
+    expect(ports.generate).not.toHaveBeenCalled();
+    const listeners = new Set<(event: { preventDefault(): void; returnValue: unknown }) => void>();
+    const cleanup = protectWorkspaceClose({
+      addEventListener: (_type, listener) => { listeners.add(listener); },
+      removeEventListener: (_type, listener) => { listeners.delete(listener); },
+    }, reopened, () => false);
+    const close = () => {
+      const event = { preventDefault: vi.fn(), returnValue: null as unknown };
+      for (const listener of listeners) listener(event);
+      return event.preventDefault;
+    };
+    expect(close()).not.toHaveBeenCalled();
+    vi.mocked(ports.saveDrafts).mockRejectedValueOnce(new DesktopPortError('STORAGE_ERROR', 'Draft removal failed.'));
+    reopened.discardDraft('one', 'root');
+    expect(await reopened.flushDraftRecovery()).toBe(false);
+    expect(reopened.getSnapshot().recovery.retained[0]?.draft).toEqual(original);
+    expect(checkpoint.entries[0]?.draft).toEqual(original);
+    expect(close()).toHaveBeenCalledOnce();
+    const retained = renderToStaticMarkup(createElement(WorkspaceView, { workspace: reopened, settings, aiReady: false }));
+    for (const value of ['Original A', 'Original description A', 'Original instructions A', 'Comparison fingerprint', 'Retry draft backup']) {
+      expect(retained).toContain(value);
+    }
+    await reopened.retryDraftRecovery();
+    expect(await reopened.flushDraftRecovery()).toBe(true);
+    expect(checkpoint.entries).toEqual([]);
+    expect(close()).not.toHaveBeenCalled();
+    cleanup();
+    const discarded = new Workspace(ports);
+    await discarded.initialize();
+    expect(discarded.getDraft('one', 'root')).toBeUndefined();
+    expect(library.documents).toEqual([]);
+  });
   it.each(['constructor', 'toString', '__proto__'])('server-renders a loaded world and its proposals for the valid map/node ID %s', async (id) => {
     const library = addNode(createMapLibrary([createTopicMap(id, id, `World ${id}`)]), id, {
       id: 'manual', parentId: id, text: 'Protected branch',
