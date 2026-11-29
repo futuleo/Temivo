@@ -173,6 +173,36 @@ describe('file workflow over real isolated SQLite/CAS/recovery', () => {
     expect(workspace.getSnapshot().library).toBe(before);
     expect(workspace.getSnapshot().error).toContain('fresh, unused');
   });
+  it('keeps earlier history and unresolved local/stored/orphan recovery conflicts through copy import', async () => {
+    const draft = createNodeDraft(initial.documents[0]!, 'root');
+    const base: RecoveryEntry = { mapId: 'one', nodeId: 'root', draft: {
+      ...draft, fields: { ...draft.fields, text: 'Base checkpoint' },
+    } };
+    const orphan: RecoveryEntry = { ...base, mapId: 'orphan', nodeId: 'orphan-node' };
+    const { workspace, ports, recovery } = await setup({}, [base, orphan]);
+    vi.mocked(ports.saveDrafts).mockRejectedValueOnce(new DesktopPortError('VERSION_CONFLICT', 'Fixture recovery conflict'));
+    workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Local intent' });
+    workspace.discardDraft('orphan', 'orphan-node');
+    expect(await workspace.flushDraftRecovery()).toBe(false);
+    await recovery.save([
+      { ...base, draft: { ...base.draft, fields: { ...base.draft.fields, text: 'Stored intent' } } },
+      { ...orphan, draft: { ...orphan.draft, fields: { ...orphan.draft.fields, text: 'Stored orphan intent' } } },
+    ], 1);
+    await workspace.retryDraftRecovery();
+    expect(workspace.getSnapshot().recovery.conflicts).toHaveLength(2);
+    workspace.renameMap('one', 'Renamed before import'); await workspace.save();
+    const conflicts = workspace.getSnapshot().recovery.conflicts;
+    await workspace.previewImport();
+    expect(await workspace.confirmImport(workspace.getSnapshot().importPreview!)).toBe(true);
+    expect(workspace.getSnapshot().recovery.conflicts).toEqual(conflicts);
+    expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Local intent');
+    workspace.undo(); await workspace.save();
+    expect(workspace.getSnapshot().undoLabel).toBe('Rename map');
+    workspace.undo(); await workspace.save();
+    expect(workspace.currentDocument()?.map.title).toBe('Saved one');
+    expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Local intent');
+    expect(workspace.getSnapshot().recovery.conflicts).toHaveLength(2);
+  });
   it('exports only acknowledged snapshots, format dimensions and cancellation without saving domain changes', async () => {
     const { workspace, ports } = await setup();
     workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Excluded draft' });
