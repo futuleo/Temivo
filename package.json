@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "pnpm --filter @temivo/desktop dev",
     "build": "pnpm -r --if-present build",
-    "typecheck": "pnpm -r --if-present typecheck",
+    "typecheck": "tsc -p scripts/tsconfig.packaging.json && pnpm -r --if-present typecheck",
     "lint": "eslint .",
     "test": "pnpm test:tooling && pnpm -r --if-present test",
     "test:unit": "pnpm test:tooling && pnpm -r --if-present test:unit",
@@ -18,10 +18,15 @@
     "test:coverage": "pnpm -r --if-present test:coverage",
     "storybook:build": "pnpm --filter @temivo/desktop storybook:build",
     "test:tooling": "node --test scripts/*.test.mjs .github/hooks/scripts/*.test.mjs",
-    "env:check": "node scripts/env-check.mjs"
+    "env:check": "node scripts/env-check.mjs",
+    "package:macos": "node scripts/macos-package.mjs",
+    "package:macos:audit": "node scripts/macos-audit.mjs"
   },
   "devDependencies": {
+    "@electron/asar": "4.3.4",
     "@eslint/js": "^10.0.1",
+    "@types/node": "24.19.2",
+    "electron-builder": "26.18.0",
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.13.0",

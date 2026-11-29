@@ -1,0 +1,380 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
+
+import * as asar from '@electron/asar';
+import { Arch, MacPackager, Packager, Platform } from 'electron-builder';
+
+import { appId, macosBuilderConfig } from './macos-builder.config.mjs';
+import { assertArchivePaths, assertBundlePath, auditAsar, auditBundle, auditZipBeforeExtraction, bundleInventory, validateManifest, zipEntries } from './macos-audit.mjs';
+import { assertArtifacts, assertHost, assertInside, buildInventory, dependencyMetadata, packageMetadata, packagingEnvironment, repository, run } from './macos-package.mjs';
+import { buildDistributables } from './macos-package-worker.mjs';
+
+const hash = (text) => createHash('sha256').update(text).digest('hex');
+const metadata = packageMetadata({ version: '0.0.0', main: './out/main/index.js' });
+
+function temporary(t) {
+  const root = mkdtempSync(join(tmpdir(), 'temivo-package-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function write(root, path, content = 'fixture') {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), content);
+}
+
+function compiledFixture(t) {
+  const root = temporary(t);
+  for (const path of ['out/main/index.js', 'out/preload/index.js', 'out/renderer/index.html', 'out/renderer/assets/index-fixture.js', 'out/renderer/assets/index-fixture.css']) write(root, path);
+  write(root, 'package.json', JSON.stringify(metadata));
+  const manifest = {
+    format: 'temivo-macos-package', version: 1, head: 'a'.repeat(40), arch: 'arm64',
+    appVersion: '0.0.0', compiled: buildInventory(root), metadata,
+  };
+  return { root, manifest };
+}
+
+test('accepts native arm64 and Intel, rejects other OS, unsupported arch and Rosetta', () => {
+  assert.equal(assertHost('darwin', 'arm64', 'arm64'), 'arm64');
+  assert.equal(assertHost('darwin', 'x64', 'x86_64'), 'x64');
+  for (const host of [['linux', 'x64', 'x86_64'], ['win32', 'x64', 'x86_64'], ['darwin', 'ia32', 'i386'], ['darwin', 'x64', 'arm64'], ['darwin', 'arm64', 'x86_64']]) {
+    assert.throws(() => assertHost(...host), /host|architecture/);
+  }
+});
+
+test('uses a constructed credential-free environment and generated HOME/cache/tmp', () => {
+  const env = packagingEnvironment('/generated/work', '/native/node/bin/node');
+  assert.deepEqual(env, {
+    PATH: '/native/node/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+    HOME: '/generated/work/home', TMPDIR: '/generated/work/tmp/', CI: 'true', NODE_ENV: 'production',
+    CSC_IDENTITY_AUTO_DISCOVERY: 'false', ELECTRON_BUILDER_CACHE: '/generated/work/cache/builder',
+    ELECTRON_CACHE: '/generated/work/cache/electron', LANG: 'en_US.UTF-8',
+  });
+  assert.equal(Object.keys(env).some((key) => /APPLE|TOKEN|PASSWORD|CSC_LINK|KEYCHAIN|VITE_|NODE_OPTIONS/.test(key)), false);
+});
+
+test('typed installed-v26 config has explicit signing, notarization, publish and build isolation', () => {
+  const config = macosBuilderConfig({ stage: '/fixture/app', output: '/fixture/artifacts', version: '0.0.0', electronVersion: '45.2.1' });
+  assert.deepEqual(config.directories, { app: '/fixture/app', output: '/fixture/artifacts', buildResources: '/fixture/app/resources' });
+  assert.equal(config.extends, null);
+  assert.equal(config.mac.identity, null);
+  assert.equal(config.mac.sign, null);
+  assert.equal(config.mac.notarize, false);
+  assert.equal(config.mac.hardenedRuntime, false);
+  assert.equal(config.forceCodeSigning, false);
+  assert.equal(config.dmg.sign, false);
+  assert.equal(config.dmg.writeUpdateInfo, false);
+  assert.equal(config.publish, null);
+  assert.equal(config.npmRebuild, false);
+  assert.deepEqual(config.asar, { smartUnpack: false });
+  assert.deepEqual(config.asarUnpack, []);
+  assert.deepEqual(config.files, ['package.json', 'out/main/index.js', 'out/preload/index.js', 'out/renderer/index.html', 'out/renderer/assets/*']);
+  assert.equal(config.dmg.contents[1].path, '/Applications');
+  for (const key of ['afterSign', 'beforeBuild', 'afterPack', 'electronDist', 'extraFiles']) assert.equal(Object.hasOwn(config, key), false);
+});
+
+test('installed schema validates the typed API config in an isolated minimal project', async (t) => {
+  const root = temporary(t);
+  write(root, 'package.json', JSON.stringify(metadata));
+  mkdirSync(join(root, 'resources'));
+  const config = macosBuilderConfig({ stage: root, output: join(root, 'artifacts'), version: '0.0.0', electronVersion: '45.2.1' });
+  const packager = new Packager({ projectDir: root, config, publish: 'never', targets: Platform.MAC.createTarget(['dmg', 'zip'], Arch.arm64) });
+  await packager.validateConfig();
+  assert.equal(packager.config.mac.identity, null);
+  assert.equal(packager.config.extends, null);
+});
+
+test('installed signing method returns before any certificate/Keychain discovery for null identity', async () => {
+  let disabled = false;
+  const config = { identity: null };
+  const fake = {
+    platformSpecificBuildOptions: config,
+    helper: { handleNullIdentity: () => { disabled = true; return false; } },
+    get codeSigningInfo() { throw new Error('Forbidden certificate/Keychain access'); },
+  };
+  const signed = await MacPackager.prototype.sign.call(fake, '/fixture/Temivo.app', config, Arch.arm64);
+  assert.equal(signed, false);
+  assert.equal(disabled, true);
+});
+
+test('minimal packaged metadata cannot inherit scripts, config, dependencies or private values', () => {
+  assert.deepEqual(packageMetadata({
+    version: '0.0.0', main: './out/main/index.js', scripts: { postinstall: 'fixture' },
+    dependencies: { '@temivo/core': 'workspace:*' }, build: { sign: 'fixture' }, fixturePrivate: 'synthetic',
+  }), metadata);
+  for (const value of ['next', '../0.0.0', '1.0.0-dev', null]) assert.throws(() => packageMetadata({ version: value, main: './out/main/index.js' }));
+  assert.throws(() => packageMetadata({ version: '0.0.0', main: './src/main.ts' }));
+});
+
+test('installed dependencies match pinned API/ASAR and Electron 45; missing dependencies fail explicitly', (t) => {
+  const versions = dependencyMetadata();
+  assert.equal(versions.builder, '26.18.0');
+  assert.equal(versions.asar, '4.3.4');
+  assert.match(versions.electron, /^45\./);
+  assert.throws(() => dependencyMetadata(temporary(t)), /Cannot find module/);
+});
+
+test('missing tools and failed commands do not become successful skips', () => {
+  assert.throws(() => run('/fixture/missing-tool', []), /Required command failed/);
+  assert.throws(() => run(process.execPath, ['-e', 'process.exit(7)']), /exit 7/);
+  assert.equal(run(process.execPath, ['-e', 'process.stdout.write("fixture")']), 'fixture');
+});
+
+test('missing/incomplete build is rejected before packaging stale outputs', (t) => {
+  assert.throws(() => buildInventory(temporary(t)));
+  const { root } = compiledFixture(t);
+  rmSync(join(root, 'out/preload/index.js'));
+  assert.throws(() => buildInventory(root), /Complete compiled/);
+});
+
+test('compiled paths are an allowlist, not a blacklist of known secret filenames', (t) => {
+  const { root } = compiledFixture(t);
+  for (const path of ['out/main/not-approved.js', 'out/renderer/assets/unexpected.json', 'out/renderer/assets/source.js.map', 'out/renderer/stories/fixture.js', 'out/renderer/assets/.env']) {
+    write(root, path);
+    assert.throws(() => buildInventory(root), /whitelist/);
+    rmSync(join(root, path));
+  }
+});
+
+test('build inputs reject symlinks, empty files, source maps and unbundled runtime dependencies', (t) => {
+  const { root } = compiledFixture(t);
+  const path = 'out/main/index.js';
+  for (const text of ['', '//# sourceMappingURL=fixture', 'require("@temivo/core")', 'import React from "react";', 'require("react-dom")']) {
+    write(root, path, text);
+    assert.throws(() => buildInventory(root), /input|dependency|source map/);
+  }
+  rmSync(join(root, path));
+  symlinkSync(join(root, 'package.json'), join(root, path));
+  assert.throws(() => buildInventory(root), /Symlinks/);
+});
+
+test('generated-path confinement rejects external files and symlink escapes', (t) => {
+  const root = temporary(t);
+  const outside = temporary(t);
+  write(outside, 'fixture');
+  symlinkSync(join(outside, 'fixture'), join(root, 'link'));
+  assert.throws(() => assertInside(root, join(root, 'link')), /escapes/);
+  assert.throws(() => assertInside(root, outside), /escapes/);
+  assert.doesNotThrow(() => assertInside(root, root));
+});
+
+test('packager output requires both exact-named nonempty files and no unexpected artifacts', (t) => {
+  const root = temporary(t);
+  const paths = ['dmg', 'zip'].map((ext) => join(root, `Temivo-0.0.0-arm64-unsigned.${ext}`));
+  for (const path of paths) writeFileSync(path, Buffer.alloc(2048));
+  assert.deepEqual(assertArtifacts(paths, root, '0.0.0', 'arm64'), paths);
+  assert.throws(() => assertArtifacts(paths.slice(0, 1), root, '0.0.0', 'arm64'), /exactly/);
+  assert.throws(() => assertArtifacts([...paths, join(root, 'release.yml')], root, '0.0.0', 'arm64'), /exactly/);
+  assert.throws(() => assertArtifacts(paths, root, '0.0.0', 'x64'), /exactly/);
+  writeFileSync(paths[0], '');
+  assert.throws(() => assertArtifacts(paths, root, '0.0.0', 'arm64'), /invalid/);
+});
+
+test('mock packager gets only the explicit API options and failure propagates', async (t) => {
+  const { root } = compiledFixture(t);
+  const paths = ['dmg', 'zip'].map((ext) => join(root, `Temivo-0.0.0-arm64-unsigned.${ext}`));
+  for (const path of paths) writeFileSync(path, Buffer.alloc(2048));
+  const targets = Platform.MAC.createTarget(['dmg', 'zip'], Arch.arm64);
+  const input = { targets, output: root, stage: root, metadata, versions: { electron: '45.2.1' }, arch: 'arm64' };
+  let calls = 0;
+  const result = await buildDistributables({ ...input, build: async (options) => {
+    calls++;
+    assert.equal(options.publish, 'never');
+    assert.equal(options.projectDir, root);
+    assert.equal(options.targets, targets);
+    assert.equal(options.config.mac.identity, null);
+    assert.equal(options.config.dmg.sign, false);
+    return paths;
+  } });
+  assert.deepEqual(result, paths);
+  assert.equal(calls, 1);
+  await assert.rejects(buildDistributables({ ...input, build: async () => { throw new Error('Injected packager failure'); } }), /Injected packager failure/);
+  await assert.rejects(buildDistributables({ ...input, build: async () => [] }), /exactly/);
+});
+
+test('archive path audit rejects traversal, duplicates, foreign roots and forbidden data', () => {
+  assert.doesNotThrow(() => assertArchivePaths(['Temivo.app/', 'Temivo.app/Contents/Info.plist']));
+  for (const path of ['../Temivo.app/Contents/Info.plist', '/Temivo.app', 'Temivo.app/../outside', 'Temivo.app/Contents/.env', 'Temivo.app/Contents/node-drafts.sqlite', 'Temivo.app/Contents/source.ts', 'Temivo.app/Contents\\outside', 'Other.app/Contents/Info.plist']) {
+    assert.throws(() => assertArchivePaths([path]));
+  }
+  assert.throws(() => assertArchivePaths(['Temivo.app/', 'Temivo.app/']));
+});
+
+test('native bundle resource audit permits supplied licenses but no arbitrary resources', () => {
+  for (const path of ['Contents/MacOS/Temivo', 'Contents/Resources/app.asar', 'Contents/Resources/LICENSE.electron.txt', 'Contents/Resources/en.lproj/locale.pak']) assert.doesNotThrow(() => assertBundlePath(path));
+  for (const path of ['Contents/Resources/private.json', 'Contents/Resources/app.asar.unpacked', 'Contents/Resources/default_app.asar', 'Contents/Resources/ai-settings.json', 'Contents/Frameworks/private.pem', 'Contents/Resources/fixture.map', 'Contents/_CodeSignature/CodeResources', 'Other/Contents/Info.plist']) assert.throws(() => assertBundlePath(path));
+});
+
+test('ASAR positive audit matches exact fresh contents and minimal metadata', async (t) => {
+  const { root, manifest } = compiledFixture(t);
+  const archive = join(temporary(t), 'app.asar');
+  await asar.createPackage(root, archive);
+  const result = auditAsar(archive, manifest, asar);
+  assert.equal(result.files, Object.keys(manifest.compiled).length + 1);
+  assert.equal(result.entries['out/main/index.js'], hash('fixture'));
+});
+
+test('ASAR negative injected fixtures reject arbitrary data and altered compiled bytes', async (t) => {
+  for (const file of ['.env', 'provider-config.json', 'out/main/index.js.map', 'node_modules/fixture/index.js', 'stories/fixture.js', 'temivo.sqlite']) {
+    const { root, manifest } = compiledFixture(t);
+    write(root, file);
+    const archive = join(temporary(t), 'app.asar');
+    await asar.createPackage(root, archive);
+    assert.throws(() => auditAsar(archive, manifest, asar));
+  }
+  const { root, manifest } = compiledFixture(t);
+  write(root, 'out/main/index.js', 'changed fixture');
+  const archive = join(temporary(t), 'app.asar');
+  await asar.createPackage(root, archive);
+  assert.throws(() => auditAsar(archive, manifest, asar), /fresh compiled/);
+});
+
+test('ASAR metadata must not contain dynamic signing or arbitrary package fields', async (t) => {
+  const { root, manifest } = compiledFixture(t);
+  write(root, 'package.json', JSON.stringify({ ...metadata, build: { identity: 'synthetic fixture' } }));
+  const archive = join(temporary(t), 'app.asar');
+  await asar.createPackage(root, archive);
+  assert.throws(() => auditAsar(archive, manifest, asar));
+});
+
+test('ASAR linked, unpacked and malformed entries fail before extraction', (t) => {
+  const { manifest } = compiledFixture(t);
+  for (const stat of [{ link: 'fixture' }, { unpacked: true }, { size: 0 }, { size: Number.MAX_SAFE_INTEGER }, { files: {} }]) {
+    assert.throws(() => auditAsar('/fixture/app.asar', manifest, {
+      listPackage: () => ['/package.json'], statFile: () => stat,
+      extractFile: () => { throw new Error('Extraction should not occur'); },
+    }));
+  }
+  for (const entry of ['/../package.json', '/out//main/index.js', 'package.json', '/package.json\0']) {
+    assert.throws(() => auditAsar('/fixture/app.asar', manifest, { listPackage: () => [entry] }), /Unsafe/);
+  }
+});
+
+test('manifest cannot insert arbitrary paths, versions or untrusted metadata', (t) => {
+  const { manifest } = compiledFixture(t);
+  assert.doesNotThrow(() => validateManifest(manifest));
+  for (const change of [{ head: 'invalid' }, { arch: 'universal' }, { appVersion: '../1' }, { version: 2 }, { compiled: { '../private': 'a'.repeat(64) } }, { metadata: { ...metadata, scripts: {} } }]) {
+    assert.throws(() => validateManifest({ ...manifest, ...change }));
+  }
+});
+
+test('bundle audit checks identity, permissions and architecture without invoking the app', async (t) => {
+  const { root, manifest } = compiledFixture(t);
+  const app = join(temporary(t), 'Temivo.app');
+  write(app, 'Contents/MacOS/Temivo');
+  chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o755);
+  write(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework');
+  for (const license of ['LICENSE.electron.txt', 'LICENSES.chromium.html', 'LICENSE.react.txt', 'LICENSE.react-dom.txt']) write(app, `Contents/Resources/${license}`);
+  write(app, 'Contents/Info.plist');
+  await asar.createPackage(root, join(app, 'Contents/Resources/app.asar'));
+  const commands = [];
+  const plist = { CFBundleIdentifier: appId, CFBundleName: 'Temivo', CFBundleExecutable: 'Temivo', CFBundleShortVersionString: '0.0.0', CFBundleVersion: '0.0.0' };
+  const command = (tool, args) => {
+    commands.push([tool, args]);
+    return tool.endsWith('plutil') ? JSON.stringify(plist) : tool.endsWith('file') ? 'Mach-O 64-bit arm64 fixture' : 'arm64';
+  };
+  const result = auditBundle(app, manifest, asar, command);
+  assert.equal(result.summary.application.files, 6);
+  assert.equal(commands.every(([tool]) => ['/usr/bin/plutil', '/usr/bin/lipo', '/usr/bin/file'].includes(tool)), true);
+  assert.throws(() => auditBundle(app, manifest, asar, () => JSON.stringify({ ...plist, CFBundleIdentifier: 'wrong' })), /identity/);
+  assert.throws(() => auditBundle(app, manifest, asar, (tool) => tool.endsWith('plutil') ? JSON.stringify(plist) : 'x86_64'), /architecture/);
+  chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o644);
+  assert.throws(() => auditBundle(app, manifest, asar, command), /executable/);
+});
+
+test('bundle inventory rejects external symlinks and reflects executable permission changes', (t) => {
+  const app = temporary(t);
+  write(app, 'Contents/MacOS/Temivo');
+  const before = bundleInventory(app);
+  chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o755);
+  assert.notDeepEqual(bundleInventory(app), before);
+  symlinkSync('/usr/bin/true', join(app, 'Contents/Resources'));
+  assert.throws(() => bundleInventory(app), /escapes/);
+  assert.equal(lstatSync(join(app, 'Contents/Resources')).isSymbolicLink(), true);
+});
+
+test('installed electron-vite/Vite resolves all production targets without .env loading or exposed variables', async () => {
+  const require = createRequire(join(repository, 'apps/desktop/package.json'));
+  const electronVite = await import(pathToFileURL(require.resolve('electron-vite')).href);
+  const vite = await import(pathToFileURL(require.resolve('vite')).href);
+  const config = await electronVite.resolveConfig({
+    root: join(repository, 'apps/desktop'),
+    configFile: join(repository, 'apps/desktop/electron.vite.config.ts'),
+  }, 'build', 'production');
+  for (const target of ['main', 'preload', 'renderer']) {
+    const resolved = await vite.resolveConfig(config.config[target], 'build', 'production');
+    assert.equal(resolved.envDir, false);
+    assert.deepEqual(resolved.envPrefix, []);
+  }
+});
+
+function zipFixture(entries) {
+  const local = [];
+  const central = [];
+  let offset = 0;
+  for (const { name, content = '', mode = 0o100644 } of entries) {
+    const encoded = Buffer.from(name);
+    const data = Buffer.from(content);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt32LE(data.length, 18);
+    header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(encoded.length, 26);
+    const directory = Buffer.alloc(46);
+    directory.writeUInt32LE(0x02014b50);
+    directory.writeUInt16LE(0x0314, 4);
+    directory.writeUInt16LE(20, 6);
+    directory.writeUInt32LE(data.length, 20);
+    directory.writeUInt32LE(data.length, 24);
+    directory.writeUInt16LE(encoded.length, 28);
+    directory.writeUInt32LE((mode << 16) >>> 0, 38);
+    directory.writeUInt32LE(offset, 42);
+    local.push(header, encoded, data);
+    central.push(directory, encoded);
+    offset += header.length + encoded.length + data.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(Buffer.concat(central).length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...local, ...central, end]);
+}
+
+test('ZIP parser bounds central/local entries and rejects traversal, encryption and malformed offsets', () => {
+  const data = zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o100755 }]);
+  assert.deepEqual(zipEntries(data), [{ name: 'Temivo.app/Contents/MacOS/Temivo', bytes: 7, type: 0x8000, executable: true }]);
+  for (const name of ['Temivo.app/../../outside', 'Temivo.app/Contents/.env', '/Temivo.app/Contents/Info.plist']) assert.throws(() => zipEntries(zipFixture([{ name }])));
+  assert.throws(() => zipEntries(Buffer.from('fixture')));
+  const malformed = Buffer.from(data);
+  malformed.writeUInt32LE(0xffffffff, malformed.length - 6);
+  assert.throws(() => zipEntries(malformed));
+  const encrypted = Buffer.from(data);
+  encrypted.writeUInt16LE(1, 6);
+  assert.throws(() => zipEntries(encrypted));
+  const duplicate = zipFixture([{ name: 'Temivo.app/fixture' }, { name: 'Temivo.app/fixture' }]);
+  assert.throws(() => zipEntries(duplicate));
+});
+
+test('ZIP symlinks and file types are verified against the audited app before any extraction', (t) => {
+  const root = temporary(t);
+  const path = join(root, 'fixture.zip');
+  const entry = { name: 'Temivo.app/Contents/Frameworks/Link', content: 'Versions/Current', mode: 0o120777 };
+  const inventory = { 'Contents/Frameworks/Link': { link: 'Versions/Current' } };
+  writeFileSync(path, zipFixture([entry]));
+  assert.equal(auditZipBeforeExtraction(path, inventory, () => 'Versions/Current'), 1);
+  assert.throws(() => auditZipBeforeExtraction(path, inventory, () => '/outside'), /symlink/);
+  writeFileSync(path, zipFixture([{ ...entry, mode: 0o100644 }]));
+  assert.throws(() => auditZipBeforeExtraction(path, inventory, () => 'Versions/Current'), /symlink/);
+  assert.throws(() => auditZipBeforeExtraction(path, {}), /absent/);
+  writeFileSync(path, zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o120777 }]));
+  assert.throws(() => auditZipBeforeExtraction(path, { 'Contents/MacOS/Temivo': { bytes: 7, executable: true } }), /type/);
+});

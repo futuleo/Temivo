@@ -6,16 +6,26 @@ const bundledWorkspaceDeps = ['@temivo/core'];
 
 export default defineConfig({
   main: {
+    envDir: false,
+    envPrefix: [],
     build: {
       externalizeDeps: { exclude: bundledWorkspaceDeps },
     },
   },
   preload: {
+    envDir: false,
+    envPrefix: [],
     build: {
       externalizeDeps: { exclude: bundledWorkspaceDeps },
     },
   },
   renderer: {
-    plugins: [react()],
+    envDir: false,
+    envPrefix: [],
+    plugins: [
+      react(),
+      // electron-vite 5's renderer preset replaces false envDir; restore it after the preset.
+      { name: 'temivo-no-build-env', enforce: 'post', config: () => ({ envDir: false, envPrefix: [] }) },
+    ],
   },
 });

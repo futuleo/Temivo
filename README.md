@@ -38,7 +38,103 @@ Electron downloads its binary the first time it runs. To fetch it up front, run
 
 To run the production build locally: `pnpm build && pnpm --filter @temivo/desktop start`.
 
-### Linux notes
+## Unsigned current-host macOS distribution (Stage 5)
+
+On **native Apple Silicon or Intel macOS**, with compatible Node and the pinned pnpm version:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm test:components
+pnpm test:coverage
+pnpm storybook:build
+# Commit the reviewed source before packaging: the command requires a clean checkout.
+pnpm package:macos
+# Substitute the generated directory printed by the packaging command:
+pnpm package:macos:audit apps/desktop/dist/macos/<version>-<arch>-<source-sha-prefix>-<run-id>
+```
+
+Packaging does **not** launch Electron or Temivo. It requires macOS's `uname`, `lipo`, `file`,
+`plutil`, `hdiutil`, `ditto` and `unzip`; missing tools/dependencies/build outputs, non-macOS hosts,
+unsupported architectures and Rosetta Node/host mismatches fail explicitly. Public Electron and
+builder tools can be downloaded on the first build. No cloud credentials, local `.env`, certificate,
+provisioning profile, Xcode signing setup or Keychain access is needed. The Windows-only transitive
+`electron-winstaller` install script is explicitly disabled, not approved.
+
+The pinned **electron-builder 26.18.0** programmatic API and **@electron/asar 4.3.4** are used,
+not the environment-loading builder CLI or the unreleased v27 schema. See the official
+[electron-vite distribution guide](https://electron-vite.org/guide/distribution),
+[stable v26 API](https://www.electron.build/v26/docs/api/) and
+[stable v26 macOS options](https://www.electron.build/v26/docs/mac/). The installed schema is
+checked by TypeScript and an isolated configuration test; the installed signing method is tested
+to return on `identity: null` before certificate/Keychain discovery.
+
+Each run rebuilds main, preload and renderer in sequence into its own new `work/app/out`,
+using the production electron-vite config. It does not package old `apps/desktop/out` or collide
+with that development build. Vite environment loading/exposure is disabled for all production
+targets (including a post-preset guard for electron-vite 5's renderer). The build/packager child
+receives a constructed environment and generated HOME/cache/temp directories, not inherited
+credentials, Electron mirror URLs, `NODE_OPTIONS` or signing settings. The builder project is a
+new minimal staging package, so repository/local builder config discovery cannot read user files.
+The config explicitly disables signing, notarization, hardened signing runtime, DMG signing,
+publish/update metadata and dependency rebuilds. Electron's renderer sandbox, context isolation,
+CSP, navigation, permission and typed IPC policies remain unchanged.
+
+Outputs are preserved locally in the printed ignored directory:
+
+| File | Meaning |
+| --- | --- |
+| `Temivo-0.0.0-<arch>-unsigned.dmg` | Compressed drag-install disk image with `Temivo.app` and an `/Applications` link. |
+| `Temivo-0.0.0-<arch>-unsigned.zip` | ZIP containing the same complete app bundle, preserving executable permissions and internal symlinks. |
+| `mac-arm64/Temivo.app` or `mac/Temivo.app` | Unpacked Apple Silicon or Intel bundle for independent read-only inspection. |
+| `build-manifest.json` | Exact source SHA, numeric app version, host architecture, installed tooling versions and fresh compiled-file hashes. |
+| `audit.json` | Actual DMG/ZIP sizes **in bytes**, SHA-256 checksums, bundle/ASAR inventory hashes, native architecture and audit results. |
+| `work/` | This run's generated compiled staging app and public download caches; not included in either artifact. |
+
+The CLI prints actual paths, sizes, hashes, version and architecture rather than a fixed size estimate.
+To check a downloaded/copied artifact separately, compare `shasum -a 256 <artifact>` with
+`audit.json`. The workflow is reproducible from the committed source and pinned lockfile; it does
+**not** claim byte-for-byte reproducibility of compressed archives with filesystem timestamps.
+`0.0.0` is an initial development version, **not a stamped/certified release**.
+
+Only compiled main/preload JavaScript, renderer HTML/hashed JS/CSS and minimal safe package
+metadata go into ASAR. The shared core and React are bundled, not shipped as workspace source
+or development `node_modules`. The archive audit compares every ASAR file with the fresh build
+and rejects unexpected files, symlinks/unpacked content, source maps, source/tests/stories,
+map/draft databases, provider configuration, environment/credential files and signing manifests.
+The native bundle retains Electron/Chromium and bundled React/React DOM licenses. There is no
+custom Temivo icon yet; the supplied Electron icon is retained honestly.
+
+The audit inspects `Info.plist`, executable permissions, main/framework architecture and the full
+native bundle without executing it. ZIP central/local entries, types, sizes, permissions and symlink
+targets are checked **before extraction**, followed by a complete bundle comparison. DMG
+verification and a temporary **read-only, no-browse/no-auto-open** mount check the drag-install
+link and compare the mounted bundle. Temporary inspection directories are cleaned after detach;
+packaged artifacts and build evidence stay available. Failure never becomes a skipped/successful
+package. These are tooling/archive checks, not runtime acceptance.
+
+The package identity is `io.github.futuleo.temivo`, product/application name **Temivo**. Electron's
+default packaged `userData` directory is therefore `~/Library/Application Support/Temivo`,
+separate from the development package name `@temivo/desktop` and its default
+`~/Library/Application Support/@temivo/desktop`. Packaging/audit never accesses, resets or
+migrates either directory. Later user-authorized launches use the existing storage and lazy
+platform-protected provider settings; changing the product identity later requires explicit review.
+
+**Unsigned limitations:** the outer app/DMG is neither Developer-ID signed nor notarized;
+Electron's supplied nested binary signatures are not a Temivo release signature or certification.
+Gatekeeper may block a quarantined download. Only after independently trusting the artifact,
+the user can drag the app from the mounted image into Applications (or extract the ZIP) and use
+macOS's explicit **Open Anyway** approval if offered. No instructions here disable Gatekeeper,
+strip quarantine recursively, relax the sandbox or bypass organizational policy. Installation,
+launch/display behavior, actual provider calls, safeStorage/Keychain, userData durability and
+signing/notarization have **not** been certified. This command builds only the current host
+architecture; no universal, other-architecture, Linux, Windows, App Store, update server,
+auto-update, upload, publish or release workflow is provided.
+
+## Linux notes
 
 - On a headless machine, run Electron with a virtual display: `xvfb-run -a pnpm dev`.
 - If Electron aborts with “The SUID sandbox helper binary was found, but is not configured

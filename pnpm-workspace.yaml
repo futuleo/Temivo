@@ -11,3 +11,5 @@ catalog:
 # Electron downloads its binary on first use, or explicitly via `pnpm --filter @temivo/desktop exec install-electron`.
 allowBuilds:
   esbuild: true
+  # A transitive Windows-only packager; no Windows artifacts are built here.
+  electron-winstaller: false
