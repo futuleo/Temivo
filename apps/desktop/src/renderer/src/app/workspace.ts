@@ -56,7 +56,7 @@ export interface WorkspaceState {
   readonly expandedNodes: ReadonlyMap<string, readonly string[]>;
   readonly expandedWorlds: readonly string[];
   readonly drafts: ReadonlyMap<string, DraftEntry>;
-  readonly orphanDraftKeys: ReadonlySet<string>;
+  readonly retainedDraftKeys: ReadonlySet<string>;
   readonly proposals: ReadonlyMap<string, ProposalEntry>;
   readonly generation: GenerationRequest | null;
   readonly generationStatus: string | null;
@@ -72,13 +72,19 @@ function hasDraftSource(library: MapLibrary | null, entry: DraftEntry): boolean 
     ?.map.nodes.some((node) => node.id === entry.nodeId) ?? false;
 }
 
+function draftSourceChanged(library: MapLibrary | null, entry: DraftEntry): boolean {
+  const document = library?.documents.find((item) => item.map.id === entry.mapId);
+  return !document?.map.nodes.some((node) => node.id === entry.nodeId) ||
+    entry.draft.base !== nodeFingerprint(document, entry.nodeId);
+}
+
 export function isRecoverableDraft(
   entry: DraftEntry,
-  state: Pick<WorkspaceState, 'library' | 'orphanDraftKeys'>,
+  state: Pick<WorkspaceState, 'library' | 'retainedDraftKeys'>,
 ): boolean {
-  // Losing the source can rebase protected fields to equality without discarding their intent.
+  // Equality with the old baseline does not resolve intent against a missing or changed source.
   return isDraftDirty(entry.draft) ||
-    (state.orphanDraftKeys.has(draftKey(entry.mapId, entry.nodeId)) && !hasDraftSource(state.library, entry));
+    (state.retainedDraftKeys.has(draftKey(entry.mapId, entry.nodeId)) && draftSourceChanged(state.library, entry));
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -90,7 +96,7 @@ export class Workspace {
     library: null, revision: null, loading: true, saving: false, dirty: false,
     storageConflict: false, error: null, saveError: null, page: 'library',
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
-    expandedWorlds: [], drafts: new Map(), orphanDraftKeys: new Set(), proposals: new Map(), generation: null, generationStatus: null,
+    expandedWorlds: [], drafts: new Map(), retainedDraftKeys: new Set(), proposals: new Map(), generation: null, generationStatus: null,
     recovery: { status: 'loading', error: null, conflicts: [], retained: [] },
   };
   private readonly listeners = new Set<() => void>();
@@ -120,7 +126,7 @@ export class Workspace {
     // Recovery already owns the merge; do not feed pending applied entries back behind it.
     this.update({
       drafts,
-      orphanDraftKeys: new Set([...entries].filter(([, entry]) => !hasDraftSource(this.state.library, entry)).map(([key]) => key)),
+      retainedDraftKeys: new Set([...entries].filter(([, entry]) => draftSourceChanged(this.state.library, entry)).map(([key]) => key)),
     }, false);
   }
 
@@ -133,7 +139,7 @@ export class Workspace {
         entries.set(key, applied ? { ...entry, draft: {
           ...entry.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
         } } : entry);
-        if (!hasDraftSource(this.state.library, entry)) protectedKeys.add(key);
+        if (this.state.retainedDraftKeys.has(key)) protectedKeys.add(key);
       } else if (applied) entries.set(key, applied.entry);
     }
     this.recovery.replace([...entries.values()], [...protectedKeys]);
@@ -177,12 +183,12 @@ export class Workspace {
     this.update({ loading: true, error: null });
     try {
       const snapshot = await this.ports.load();
-      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+      const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, entry] of this.state.drafts) {
-        if (hasDraftSource(snapshot.library, entry)) orphanDraftKeys.delete(key);
+        if (!draftSourceChanged(snapshot.library, entry)) retainedDraftKeys.delete(key);
       }
       this.update({
-        library: snapshot.library, orphanDraftKeys, revision: snapshot.revision, loading: false,
+        library: snapshot.library, retainedDraftKeys, revision: snapshot.revision, loading: false,
         generationStatus: snapshot.library.documents.some((document) => document.activeGeneration !== null)
           ? 'A previous generation did not finish in this session. Saved maps are unchanged; generate again when ready.'
           : null,
@@ -203,17 +209,18 @@ export class Workspace {
   private setLibrary(library: MapLibrary): void {
     const path = this.state.path ? reconcileNavigation(library, this.state.path) : null;
     const drafts = new Map(this.state.drafts);
-    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+    const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
     for (const [key, entry] of drafts) {
-      if (hasDraftSource(library, entry)) orphanDraftKeys.delete(key);
-      else if (isRecoverableDraft(entry, this.state) || this.appliedDrafts.has(key)) orphanDraftKeys.add(key);
+      if (!draftSourceChanged(library, entry)) retainedDraftKeys.delete(key);
+      else if (isRecoverableDraft(entry, this.state) || this.appliedDrafts.has(key)) retainedDraftKeys.add(key);
       const document = library.documents.find((item) => item.map.id === entry.mapId);
-      if (document?.map.nodes.some((node) => node.id === entry.nodeId) && !isDraftDirty(entry.draft)) {
+      if (document?.map.nodes.some((node) => node.id === entry.nodeId) &&
+        !isRecoverableDraft(entry, { library, retainedDraftKeys })) {
         drafts.set(key, { ...entry, draft: createNodeDraft(document, entry.nodeId) });
       }
     }
     this.update({
-      library, path, dirty: true, drafts, orphanDraftKeys, error: null,
+      library, path, dirty: true, drafts, retainedDraftKeys, error: null,
       proposals: new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
       page: this.state.page === 'world' && !path ? 'library' : this.state.page,
       collectionId: library.collections.some((item) => item.id === this.state.collectionId) ? this.state.collectionId : null,
@@ -250,19 +257,19 @@ export class Workspace {
     try {
       const snapshot = await this.ports.save(library, revision);
       const drafts = new Map(this.state.drafts);
-      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+      const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, applied] of submittedDrafts) {
         if (this.appliedDrafts.get(key) !== applied) continue;
         if (!hasDraftSource(library, applied.entry)) {
-          orphanDraftKeys.add(key);
+          retainedDraftKeys.add(key);
           const current = drafts.get(key) ?? applied.entry;
           drafts.set(key, { ...current, draft: {
             ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
           } });
-        } else orphanDraftKeys.delete(key);
+        } else retainedDraftKeys.delete(key);
         this.appliedDrafts.delete(key);
       }
-      this.update({ drafts, orphanDraftKeys, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
+      this.update({ drafts, retainedDraftKeys, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
       return true;
     } catch (error) {
       this.update({
@@ -281,7 +288,7 @@ export class Workspace {
     try {
       const snapshot = await this.ports.load();
       const drafts = new Map(this.state.drafts);
-      const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
+      const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       const protectedDrafts = new Set([
         ...this.appliedDrafts.keys(),
         ...[...drafts].filter(([, entry]) => isRecoverableDraft(entry, this.state)).map(([key]) => key),
@@ -292,18 +299,19 @@ export class Workspace {
           ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
         } });
       }
+      // Protected identities may have no current local node to visit in the preservation loop.
       for (const key of protectedDrafts) {
         const entry = drafts.get(key);
-        if (entry && !hasDraftSource(snapshot.library, entry)) orphanDraftKeys.add(key);
+        if (entry && draftSourceChanged(snapshot.library, entry)) retainedDraftKeys.add(key);
+        else retainedDraftKeys.delete(key);
       }
       for (const document of this.state.library?.documents ?? []) {
         const remote = snapshot.library.documents.find((item) => item.map.id === document.map.id);
         for (const node of document.map.nodes) {
           const key = draftKey(document.map.id, node.id);
-          const draft = drafts.get(key);
-          if (draft && isRecoverableDraft(draft, { library: snapshot.library, orphanDraftKeys })) continue;
-          if (!protectedDrafts.has(key) && remote && nodeFingerprint(document, node.id) === nodeFingerprint(remote, node.id)) continue;
-          const local = draft && protectedDrafts.has(key) ? draft.draft : createNodeDraft(document, node.id);
+          if (protectedDrafts.has(key)) continue;
+          if (remote && nodeFingerprint(document, node.id) === nodeFingerprint(remote, node.id)) continue;
+          const local = createNodeDraft(document, node.id);
           const original = remote?.map.nodes.some((item) => item.id === node.id) ? nodeFields(remote, node.id) : {
             text: '', description: '', instructions: '', detail: 'brief' as const, depth: '1',
           };
@@ -311,7 +319,7 @@ export class Workspace {
         }
       }
       this.appliedDrafts.clear();
-      this.update({ drafts, orphanDraftKeys, proposals: new Map(), generationStatus: null });
+      this.update({ drafts, retainedDraftKeys, proposals: new Map(), generationStatus: null });
       this.setLibrary(snapshot.library);
       this.update({ revision: snapshot.revision, loading: false, dirty: false, storageConflict: false, saveError: null });
     } catch (error) {
@@ -415,9 +423,9 @@ export class Workspace {
     if (!document?.map.nodes.some((node) => node.id === nodeId)) return;
     const key = draftKey(mapId, nodeId);
     this.recovery.remove(mapId, nodeId);
-    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
-    orphanDraftKeys.delete(key);
-    this.update({ drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) }), orphanDraftKeys });
+    const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
+    retainedDraftKeys.delete(key);
+    this.update({ drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) }), retainedDraftKeys });
   }
 
   discardDraft(mapId: string, nodeId: string): void {
@@ -429,9 +437,9 @@ export class Workspace {
     const drafts = new Map(this.state.drafts);
     const key = draftKey(mapId, nodeId);
     drafts.delete(key);
-    const orphanDraftKeys = new Set(this.state.orphanDraftKeys);
-    orphanDraftKeys.delete(key);
-    this.update({ drafts, orphanDraftKeys });
+    const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
+    retainedDraftKeys.delete(key);
+    this.update({ drafts, retainedDraftKeys });
   }
 
   applyDraft(mapId: string, nodeId: string, overwrite = false): boolean {
@@ -527,7 +535,8 @@ export class Workspace {
     if (!document) return;
     const liveIds = new Set(document.map.nodes.map((node) => node.id));
     const dirtyIds = new Set([...this.state.drafts.values()]
-      .filter((entry) => entry.mapId === document.map.id && liveIds.has(entry.nodeId) && isDraftDirty(entry.draft))
+      .filter((entry) => entry.mapId === document.map.id && liveIds.has(entry.nodeId) &&
+        isRecoverableDraft(entry, { library, retainedDraftKeys: this.state.retainedDraftKeys }))
       .map((entry) => entry.nodeId));
     if (dirtyIds.size === 0) return;
     for (const change of plan.changes) {
@@ -550,8 +559,8 @@ export class Workspace {
     }
     let request: GenerationRequest | null = null;
     try {
-      const draft = this.getDraft(mapId, nodeId);
-      if (draft && isDraftDirty(draft)) throw new Error('Apply the selected node draft before generating.');
+      const draft = this.state.drafts.get(draftKey(mapId, nodeId));
+      if (draft && isRecoverableDraft(draft, this.state)) throw new Error('Apply the selected node draft before generating.');
       const begun = beginGeneration(this.available(), mapId, nodeId, mode);
       request = begun.request;
       this.setLibrary(begun.library);

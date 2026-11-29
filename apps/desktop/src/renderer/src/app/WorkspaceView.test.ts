@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { addNode, createMapLibrary, createTopicMap, editNode } from '@temivo/core';
 import { App } from './index';
+import { createNodeDraft, isDraftDirty } from '../entities/map';
 import { DesktopPortError, Workspace } from './workspace';
 import { protectWorkspaceClose } from './workspace-close';
 import type { WorkspacePorts } from './workspace';
@@ -17,6 +18,62 @@ const settings: ProviderSettingsProps = {
 };
 
 describe('assembled application presentation without a DOM or running app', () => {
+  it.each(['Applied B', 'Remote D'])('offers explicit comparison/apply for a restored baseline-equal draft over %s', async (text) => {
+    const initial = editNode(createMapLibrary([createTopicMap('one', 'root', 'Original A')]), 'one', 'root', {
+      description: 'Description A', context: { instructions: 'Instructions A', detail: 'detailed', depth: 7 },
+    });
+    const original = createNodeDraft(initial.documents[0]!, 'root');
+    const library = editNode(initial, 'one', 'root', {
+      text, description: 'Changed description',
+      context: { instructions: 'Changed instructions', detail: 'brief', depth: 3 },
+    });
+    let checkpoint: RecoverySnapshot = { revision: 1, entries: [{ mapId: 'one', nodeId: 'root', draft: original }] };
+    const ports: WorkspacePorts = {
+      load: async () => ({ library, revision: 2 }), save: vi.fn(),
+      loadDrafts: async () => checkpoint,
+      saveDrafts: vi.fn<WorkspacePorts['saveDrafts']>(async (entries, revision) => {
+        expect(revision).toBe(checkpoint.revision);
+        checkpoint = { entries, revision: revision + 1 };
+        return checkpoint;
+      }),
+      generate: vi.fn(), cancel: vi.fn(), newId: () => 'unused',
+    };
+    const workspace = new Workspace(ports);
+    await workspace.initialize();
+    workspace.openWorld('one');
+    expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(false);
+    const html = renderToStaticMarkup(createElement(WorkspaceView, { workspace, settings, aiReady: true }));
+    expect(html).toContain('Unapplied node drafts (1)');
+    expect(html).toContain('Saved content changed while you were editing');
+    expect(html).toMatch(/<button type="submit" class="primary">Apply my draft/);
+    expect(html).not.toContain('>Applied fields</span>');
+    expect(html).toContain('Original A');
+    expect(html).toContain('Description A');
+    expect(html).toContain('Instructions A');
+    await workspace.generate('one', 'root', 'refresh');
+    expect(ports.generate).not.toHaveBeenCalled();
+    expect(ports.save).not.toHaveBeenCalled();
+    expect(workspace.getSnapshot().library).toBe(library);
+    expect(workspace.getDraft('one', 'root')).toEqual(original);
+    expect(await workspace.flushDraftRecovery()).toBe(true);
+    expect(checkpoint.entries[0]?.draft).toEqual(original);
+    expect(workspace.applyDraft('one', 'root')).toBe(false);
+    expect(workspace.getSnapshot().library).toBe(library);
+    vi.mocked(ports.saveDrafts).mockRejectedValueOnce(new DesktopPortError('STORAGE_ERROR', 'Reset checkpoint failed.'));
+    workspace.resetDraft('one', 'root');
+    expect(await workspace.flushDraftRecovery()).toBe(false);
+    expect(checkpoint.entries[0]?.draft).toEqual(original);
+    expect(workspace.getSnapshot().recovery.retained[0]?.draft).toEqual(original);
+    expect(workspace.hasUnbackedDrafts()).toBe(true);
+    await workspace.retryDraftRecovery();
+    expect(await workspace.flushDraftRecovery()).toBe(true);
+    expect(checkpoint.entries).toEqual([]);
+    expect(workspace.getSnapshot().recovery.retained).toEqual([]);
+    expect(workspace.hasUnbackedDrafts()).toBe(false);
+    expect(workspace.getDraft('one', 'root')).toEqual(createNodeDraft(library.documents[0]!, 'root'));
+    expect(workspace.getSnapshot().library).toBe(library);
+  });
+
   it('shows acknowledged baseline-equal orphan fields and comparison baseline after source deletion and reopen', async () => {
     let library = editNode(createMapLibrary([createTopicMap('one', 'root', 'Original A')]), 'one', 'root', {
       description: 'Original description A',

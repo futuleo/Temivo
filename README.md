@@ -221,6 +221,11 @@ intent even when the latest fields equal their original baseline. Their fields, 
 comparison fingerprint remain copyable and checkpointed through reload/restart until an explicit
 discard is durably acknowledged. A local delete of an otherwise clean selected node does not
 create draft history.
+Reload reconciles protected drafts by identity even when their nodes are currently absent locally.
+If a source returns with changed content, the latest draft keeps its real original fields and
+fingerprint, stays editable in recovery, and requires explicit comparison/apply or reset.
+Equality with the old baseline is not treated as approval of the returned source. If the source
+returns with the unchanged baseline already saved, no duplicate recovery entry is needed.
 Late acknowledgments retire only retained removals covered by the submitted intent version.
 Failures keep local editing available and offer **Retry draft backup**. Multiwindow checkpoint CAS
 conflicts reload/merge disjoint edits and require explicit field comparison for overlapping edits

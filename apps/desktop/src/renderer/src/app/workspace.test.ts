@@ -171,12 +171,10 @@ describe('renderer workspace with isolated injected ports', () => {
         vi.mocked(ports.load).mockResolvedValue({ library: remote, revision: 2 });
         await workspace.reloadSaved();
         expect(workspace.getDraft('one', 'root')?.fields).toEqual(original.fields);
-        expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(kind !== 'missing-node');
+        expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(false);
         expect(isRecoverableDraft(workspace.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, workspace.getSnapshot())).toBe(true);
-        if (kind === 'missing-node') {
-          expect(workspace.getDraft('one', 'root')?.original).toEqual(original.original);
-          expect(workspace.getDraft('one', 'root')?.base).toBe(original.base);
-        }
+        expect(workspace.getDraft('one', 'root')?.original).toEqual(original.original);
+        expect(workspace.getDraft('one', 'root')?.base).toBe(original.base);
         expect(await workspace.flushDraftRecovery()).toBe(true);
         expect(storage.snapshot().entries.find((item) => item.nodeId === 'root')?.draft.fields).toEqual(original.fields);
         expect(workspace.getSnapshot().library).toBe(remote);
@@ -274,6 +272,111 @@ describe('renderer workspace with isolated injected ports', () => {
       expect(isRecoverableDraft(reopened.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, reopened.getSnapshot())).toBe(true);
     });
 
+    const reloadTransitions = (['map', 'node'] as const).flatMap((source) =>
+      (['live', 'missing'] as const).flatMap((local) =>
+        (['saved', 'applied', 'changed', 'missing'] as const).flatMap((remote) =>
+          (['original', 'applied', 'distinct'] as const).map((latest) => ({ source, local, remote, latest })))));
+
+    it.each(reloadTransitions)('$source source, local $local -> remote $remote, latest $latest retains the actual reviewed fields and baseline', async ({ source, local, remote, latest }) => {
+      const initial = editNode(fixture(), 'one', 'root', {
+        text: 'Original A', description: 'Description A',
+        context: { instructions: 'Instructions A', detail: 'detailed', depth: 7 },
+      });
+      const storage = recoveryPorts();
+      const { workspace, ports } = await setup({
+        ...storage, save: vi.fn(async () => { throw new DesktopPortError('STORAGE_ERROR', 'Library write failed.'); }),
+      }, initial);
+      const original = workspace.getDraft('one', 'root')!;
+      const appliedFields = { ...original.fields, text: 'Applied B', description: 'Description B', instructions: 'Instructions B', depth: '2' };
+      const distinctFields = { ...original.fields, text: 'Latest C', description: 'Description C', instructions: 'Instructions C', depth: '11' };
+      workspace.changeDraft('one', 'root', appliedFields);
+      expect(workspace.applyDraft('one', 'root')).toBe(true);
+      expect(await workspace.save()).toBe(false);
+      const appliedLibrary = workspace.getSnapshot().library!;
+      const fields = latest === 'original' ? original.fields : latest === 'applied' ? appliedFields : distinctFields;
+      workspace.changeDraft('one', 'root', fields);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      const expected = { ...original, fields };
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'one' && entry.nodeId === 'root')?.draft).toEqual(expected);
+      if (source === 'map') workspace.deleteMap(local === 'missing' ? 'one' : 'two');
+      else workspace.deleteNode('one', local === 'missing' ? 'root' : 'manual');
+      expect(await workspace.save()).toBe(false);
+      const remoteLibrary = remote === 'missing' ? (source === 'map' ? removeMap(initial, 'one') : removeNode(initial, 'one', 'root'))
+        : remote === 'applied' ? appliedLibrary
+          : remote === 'changed' ? editNode(initial, 'one', 'root', {
+            text: 'Remote D', description: 'Description D',
+            context: { instructions: 'Instructions D', detail: 'brief', depth: 5 },
+          }) : initial;
+      vi.mocked(ports.load).mockResolvedValue({ library: remoteLibrary, revision: 23 });
+      await workspace.reloadSaved();
+      expect(workspace.getDraft('one', 'root')).toEqual(expected);
+      expect(workspace.getSnapshot().library).toBe(remoteLibrary);
+      expect(workspace.getSnapshot().revision).toBe(23);
+      expect(ports.save).toHaveBeenCalledTimes(2);
+      const needsRecovery = latest !== 'original' || remote !== 'saved';
+      expect(isDraftDirty(workspace.getDraft('one', 'root')!)).toBe(latest !== 'original');
+      expect(isRecoverableDraft(workspace.getSnapshot().drafts.get(JSON.stringify(['one', 'root']))!, workspace.getSnapshot())).toBe(needsRecovery);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'one' && entry.nodeId === 'root')?.draft).toEqual(needsRecovery ? expected : undefined);
+      const reopened = (await setup(storage, remoteLibrary)).workspace;
+      expect(reopened.getDraft('one', 'root')).toEqual(expected);
+      await reopened.reloadSaved();
+      expect(await reopened.flushDraftRecovery()).toBe(true);
+      expect(reopened.getDraft('one', 'root')).toEqual(expected);
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'one' && entry.nodeId === 'root')?.draft).toEqual(needsRecovery ? expected : undefined);
+      if (remote === 'applied' || remote === 'changed') {
+        expect(reopened.applyDraft('one', 'root')).toBe(false);
+        expect(reopened.getSnapshot().library).toBe(remoteLibrary);
+      }
+    });
+
+    it.each([
+      ['map', 'changed'], ['map', 'missing'], ['node', 'changed'], ['node', 'missing'],
+    ] as const)('does not recover pristine fields after failed %s deletion and %s-source reload', async (source, remote) => {
+      const storage = recoveryPorts();
+      const { workspace, ports } = await setup({
+        ...storage, save: vi.fn(async () => { throw new DesktopPortError('STORAGE_ERROR', 'Deletion write failed.'); }),
+      });
+      if (source === 'map') workspace.deleteMap('one');
+      else workspace.deleteNode('one', 'root');
+      expect(await workspace.save()).toBe(false);
+      const library = remote === 'missing' ? (source === 'map' ? removeMap(fixture(), 'one') : removeNode(fixture(), 'one', 'root'))
+        : editNode(fixture(), 'one', 'root', { text: 'Remote D' });
+      vi.mocked(ports.load).mockResolvedValue({ library, revision: 2 });
+      await workspace.reloadSaved();
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries).toEqual([]);
+      expect(workspace.getSnapshot().library).toBe(library);
+      expect(ports.save).toHaveBeenCalledOnce();
+      const reopened = (await setup(storage, library)).workspace;
+      expect(reopened.getDraft('one', 'root')?.fields.text).toBe(remote === 'changed' ? 'Remote D' : undefined);
+    });
+
+    it('holds explicitly applied stale-equal fields until library acknowledgment and preserves newer typing afterward', async () => {
+      const original = createNodeDraft(fixture().documents[0]!, 'root');
+      const library = editNode(fixture(), 'one', 'root', { text: 'Remote D' });
+      const storage = recoveryPorts([{ mapId: 'one', nodeId: 'root', draft: original }]);
+      const pending = deferred<{ library: MapLibrary; revision: number }>();
+      const { workspace, ports } = await setup({ ...storage, save: vi.fn(() => pending.promise) }, library);
+      expect(workspace.applyDraft('one', 'root')).toBe(false);
+      expect(ports.save).not.toHaveBeenCalled();
+      expect(workspace.applyDraft('one', 'root', true)).toBe(true);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(storage.snapshot().entries[0]?.draft).toEqual(original);
+      const submitted = vi.mocked(ports.save).mock.calls[0]![0];
+      const newer = { ...original.fields, text: 'Latest C', instructions: 'Latest instructions C' };
+      workspace.changeDraft('one', 'root', newer);
+      pending.resolve({ library: submitted, revision: 1 });
+      expect(await workspace.save()).toBe(true);
+      expect(await workspace.flushDraftRecovery()).toBe(true);
+      expect(workspace.getSnapshot().library?.documents[0]?.map.nodes[0]?.text).toBe(original.fields.text);
+      expect(storage.snapshot().entries[0]?.draft).toEqual({
+        fields: newer, original: original.fields, base: nodeFingerprint(submitted.documents[0]!, 'root'),
+      });
+      const reopened = (await setup(storage, submitted)).workspace;
+      expect(reopened.getDraft('one', 'root')).toEqual(storage.snapshot().entries[0]?.draft);
+    });
+
     it('does not turn an ordinary clean selected node deletion into recoverable deletion history', async () => {
       const storage = recoveryPorts();
       const { workspace } = await setup(storage);
@@ -286,35 +389,42 @@ describe('renderer workspace with isolated injected ports', () => {
       expect(reopened.getDraft('one', 'root')).toBeUndefined();
     });
 
-    it('requires explicit reconciliation of an acknowledged baseline-equal orphan changed by another window', async () => {
+    it.each([
+      ['missing', 'changed'], ['missing', 'removed'],
+      ['changed-live', 'changed'], ['changed-live', 'removed'],
+    ] as const)('requires explicit stored-selection for baseline-equal %s recovery when another window has %s it', async (source, stored) => {
       const original = createNodeDraft(fixture().documents[0]!, 'root');
       const storage = recoveryPorts([{ mapId: 'one', nodeId: 'root', draft: original }]);
-      const library = removeMap(fixture(), 'one');
+      const library = source === 'missing' ? removeMap(fixture(), 'one') : editNode(fixture(), 'one', 'root', { text: 'Remote D' });
       const first = (await setup(storage, library)).workspace;
       const second = (await setup(storage, library)).workspace;
-      second.changeDraft('one', 'root', { ...original.fields, text: 'Other window C' });
+      if (stored === 'changed') second.changeDraft('one', 'root', { ...original.fields, text: 'Other window C' });
+      else if (source === 'missing') second.discardDraft('one', 'root');
+      else second.resetDraft('one', 'root');
       expect(await second.flushDraftRecovery()).toBe(true);
+      first.openWorld('two');
       first.changeDraft('two', 'root', { ...first.getDraft('two', 'root')!.fields, text: 'Disjoint X' });
       expect(await first.flushDraftRecovery()).toBe(false);
       await first.retryDraftRecovery();
       expect(await first.flushDraftRecovery()).toBe(false);
       expect(first.getSnapshot().recovery).toMatchObject({
         status: 'conflict',
-        conflicts: [{ local: { draft: original }, stored: { draft: { fields: { text: 'Other window C' } } } }],
+        conflicts: [{ local: { draft: original }, stored: stored === 'changed' ? { draft: { fields: { text: 'Other window C' } } } : null }],
       });
       expect(first.getDraft('one', 'root')).toEqual(original);
-      expect(storage.snapshot().entries[0]?.draft.fields.text).toBe('Other window C');
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'one')?.draft.fields.text).toBe(stored === 'changed' ? 'Other window C' : undefined);
       expect(first.resolveDraftRecovery(first.getSnapshot().recovery.conflicts, 'stored')).toBe(true);
       expect(await first.flushDraftRecovery()).toBe(true);
-      expect(first.getDraft('one', 'root')?.fields.text).toBe('Other window C');
+      expect(first.getDraft('one', 'root')?.fields.text).toBe(stored === 'changed' ? 'Other window C' : source === 'changed-live' ? 'Remote D' : undefined);
+      expect(storage.snapshot().entries.find((entry) => entry.mapId === 'one')?.draft.fields.text).toBe(stored === 'changed' ? 'Other window C' : undefined);
       expect(storage.snapshot().entries.find((entry) => entry.mapId === 'two')?.draft.fields.text).toBe('Disjoint X');
       expect(first.getSnapshot().library).toBe(library);
     });
 
-    it('retains baseline-equal orphan intent when recovery arrives before the library', async () => {
+    it.each(['missing', 'changed-live'] as const)('retains baseline-equal %s intent when recovery arrives before the library', async (source) => {
       const original = createNodeDraft(fixture().documents[0]!, 'root');
       const storage = recoveryPorts([{ mapId: 'one', nodeId: 'root', draft: original }]);
-      const library = removeMap(fixture(), 'one');
+      const library = source === 'missing' ? removeMap(fixture(), 'one') : editNode(fixture(), 'one', 'root', { text: 'Remote D' });
       const load = deferred<{ library: MapLibrary; revision: number }>();
       const save = vi.fn<WorkspacePorts['save']>();
       const workspace = new Workspace({

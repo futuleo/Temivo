@@ -28,7 +28,7 @@ export function NodeEditor({
   onChange, onApply, onReset, onReparent, onAddChild, onDelete, onGenerate, onSettings,
 }: NodeEditorProps) {
   const id = useId();
-  const dirty = isDraftDirty(draft);
+  const dirty = isDraftDirty(draft) || draftStale;
   const update = <K extends keyof NodeFields>(key: K, value: NodeFields[K]) => onChange({ ...draft.fields, [key]: value });
   return (
     <section className="inspector-section" aria-labelledby={`${id}-heading`}>
