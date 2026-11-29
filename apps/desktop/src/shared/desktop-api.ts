@@ -1,6 +1,10 @@
 import type { MapLibrary, MapLink, MindMap, MindMapSummary } from '@temivo/core';
 
 import type { AiApi, AiErrorCode } from './ai-api';
+import type { DraftRecoveryApi } from './draft-recovery-api';
+
+export { DRAFT_RECOVERY_CHANNELS } from './draft-recovery-api';
+export type { DraftRecoveryApi, RecoveryEntry, RecoveryFields, RecoverySnapshot } from './draft-recovery-api';
 
 export { AI_CHANNELS } from './ai-api';
 export type {
@@ -13,6 +17,7 @@ export type {
  * Keep it small and explicit: never expose Electron or Node.js objects directly.
  */
 export interface DesktopApi {
+  readonly drafts: DraftRecoveryApi;
   readonly ai: AiApi;
   readonly maps: MindMapsApi;
   readonly platform: string;

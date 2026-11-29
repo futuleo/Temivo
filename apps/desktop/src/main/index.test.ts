@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { beginGeneration, createMapLibrary, createTopicMap } from '@temivo/core';
 
-import { AI_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
+import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
 
 const startup = vi.hoisted(() => ({
   app: {
@@ -15,6 +15,10 @@ const startup = vi.hoisted(() => ({
     isPackaged: true,
   },
   showErrorBox: vi.fn(),
+  showMessageBoxSync: vi.fn().mockReturnValue(0),
+  loadDrafts: vi.fn().mockResolvedValue({ revision: 0, entries: [] }),
+  saveDrafts: vi.fn().mockResolvedValue({ revision: 1, entries: [] }),
+  closeDrafts: vi.fn(),
   openStorage: vi.fn(),
   closeStorage: vi.fn(),
   createWindow: vi.fn(),
@@ -72,7 +76,7 @@ vi.mock('electron', () => ({
       startup.windows.push(this);
     }
   },
-  dialog: { showErrorBox: startup.showErrorBox },
+  dialog: { showErrorBox: startup.showErrorBox, showMessageBoxSync: startup.showMessageBoxSync },
   ipcMain: {
     handle: (channel: string, handler: (event: unknown, ...args: unknown[]) => Promise<unknown>) => {
       startup.handlers.set(channel, handler);
@@ -82,6 +86,14 @@ vi.mock('electron', () => ({
   shell: { openExternal: vi.fn() },
   safeStorage: startup.protection,
 }));
+vi.mock('./draft-recovery-store', async (importOriginal) => {
+  const original = await importOriginal<typeof import('./draft-recovery-store')>();
+  return { ...original, DraftRecoveryStore: class {
+    load = startup.loadDrafts;
+    save = startup.saveDrafts;
+    close = startup.closeDrafts;
+  } };
+});
 vi.mock('./ai-settings-store', () => ({
   AiSettingsStore: class {
     summary = startup.getSettings;
@@ -113,16 +125,54 @@ beforeEach(() => {
   vi.clearAllMocks();
   startup.openStorage.mockReset();
   startup.closeStorage.mockReset();
+  startup.loadDrafts.mockReset().mockResolvedValue({ revision: 0, entries: [] });
+  startup.showMessageBoxSync.mockReset().mockReturnValue(0);
   startup.request.mockReset().mockResolvedValue({ changes: [] });
   startup.loadLibrary.mockReset().mockResolvedValue({
     revision: 0, library: { documents: [], links: [], collections: [], retiredMapIds: [] },
   });
+
   startup.windows.length = 0;
   startup.handlers.clear();
   vi.stubGlobal('fetch', startup.fetch);
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it('keeps recovery read failure separate from startup/library and sanitizes it with mocked storage', async () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  try {
+    startup.loadDrafts.mockRejectedValueOnce(new Error('/private/synthetic-path'));
+    await import('./index');
+    await vi.waitFor(() => expect(startup.createWindow).toHaveBeenCalledOnce());
+    expect(startup.loadDrafts).not.toHaveBeenCalled();
+    const window = startup.windows[0]!;
+    const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+    const result = await startup.handlers.get(DRAFT_RECOVERY_CHANNELS.load)?.(event);
+    expect(result).toMatchObject({ ok: false, error: { code: 'STORAGE_ERROR' } });
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(await startup.handlers.get(MIND_MAP_CHANNELS.loadLibrary)?.(event)).toMatchObject({ ok: true });
+    expect(startup.app.exit).not.toHaveBeenCalled();
+  } finally { log.mockRestore(); }
+});
+
+it('keeps native close protection by default and only honors explicit current-owner close choice', async () => {
+  await import('./index');
+  await vi.waitFor(() => expect(startup.createWindow).toHaveBeenCalledOnce());
+  const window = startup.windows[0]!;
+  const close = window.webContents.on.mock.calls.find(([name]) => name === 'will-prevent-unload')?.[1];
+  const event = { preventDefault: vi.fn() };
+  close(event);
+  expect(event.preventDefault).not.toHaveBeenCalled();
+  expect(startup.showMessageBoxSync).toHaveBeenCalledWith(window, expect.objectContaining({ defaultId: 0, cancelId: 0 }));
+  startup.showMessageBoxSync.mockReturnValue(1);
+  close(event);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  window.isDestroyed.mockReturnValue(true);
+  close(event);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(startup.readForRequest).not.toHaveBeenCalled();
 });
 
 it('surfaces startup storage failure and exits nonzero without opening a renderer', async () => {
@@ -149,7 +199,7 @@ it('registers fixed channels, keeps sandbox defaults and closes storage on quit 
   await import('./index');
   await vi.waitFor(() => expect(startup.createWindow).toHaveBeenCalledOnce());
   expect([...startup.handlers.keys()].sort()).toEqual([
-    ...Object.values(MIND_MAP_CHANNELS), ...Object.values(AI_CHANNELS),
+    ...Object.values(MIND_MAP_CHANNELS), ...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS),
   ].sort());
   expect(startup.createSettings).toHaveBeenCalledWith(
     '/tmp/temivo-startup-test/ai-settings.json', expect.objectContaining({
@@ -183,6 +233,7 @@ it('registers fixed channels, keeps sandbox defaults and closes storage on quit 
   const close = startup.app.once.mock.calls.find(([name]) => name === 'quit')?.[1];
   close();
   expect(startup.closeStorage).toHaveBeenCalledOnce();
+  expect(startup.closeDrafts).toHaveBeenCalledOnce();
 });
 
 it('authorizes only an owned live main frame before every new channel accesses storage', async () => {
@@ -195,7 +246,7 @@ it('authorizes only an owned live main frame before every new channel accesses s
     const foreignContents = { mainFrame: {}, isDestroyed: () => false };
     const validLibrary = { documents: [], links: [], collections: [], retiredMapIds: [] };
     for (const channel of [
-      MIND_MAP_CHANNELS.loadLibrary, MIND_MAP_CHANNELS.saveLibrary, ...Object.values(AI_CHANNELS),
+      MIND_MAP_CHANNELS.loadLibrary, MIND_MAP_CHANNELS.saveLibrary, ...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS),
     ]) {
       const handler = startup.handlers.get(channel);
       if (!handler) throw new Error('No mocked handler.');
@@ -211,6 +262,8 @@ it('authorizes only an owned live main frame before every new channel accesses s
     }
     expect(startup.loadLibrary).not.toHaveBeenCalled();
     expect(startup.saveLibrary).not.toHaveBeenCalled();
+    expect(startup.loadDrafts).not.toHaveBeenCalled();
+    expect(startup.saveDrafts).not.toHaveBeenCalled();
     expect(startup.getSettings).not.toHaveBeenCalled();
     expect(startup.updateSettings).not.toHaveBeenCalled();
     expect(startup.readForRequest).not.toHaveBeenCalled();
@@ -220,15 +273,18 @@ it('authorizes only an owned live main frame before every new channel accesses s
     expect(await startup.handlers.get(MIND_MAP_CHANNELS.saveLibrary)?.(event, validLibrary, 0)).toMatchObject({ ok: true });
     expect(startup.loadLibrary).toHaveBeenCalledOnce();
     expect(startup.saveLibrary).toHaveBeenCalledWith(validLibrary, 0);
+    expect(await startup.handlers.get(DRAFT_RECOVERY_CHANNELS.load)?.(event)).toMatchObject({ ok: true });
+    expect(await startup.handlers.get(DRAFT_RECOVERY_CHANNELS.save)?.(event, [], 0)).toMatchObject({ ok: true });
+    expect(startup.saveDrafts).toHaveBeenCalledWith([], 0);
     expect(await startup.handlers.get(AI_CHANNELS.getSettings)?.(event)).toMatchObject({ ok: true });
     expect(startup.getSettings).toHaveBeenCalledOnce();
     window.isDestroyed.mockReturnValue(true);
-    for (const channel of Object.values(AI_CHANNELS)) {
+    for (const channel of [...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS)]) {
       expect(await startup.handlers.get(channel)?.(event)).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
     }
     window.isDestroyed.mockReturnValue(false);
     window.webContents.isDestroyed.mockReturnValue(true);
-    for (const channel of Object.values(AI_CHANNELS)) {
+    for (const channel of [...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS)]) {
       expect(await startup.handlers.get(channel)?.(event)).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
     }
     window.webContents.isDestroyed.mockReturnValue(false);
@@ -242,12 +298,16 @@ it('authorizes only an owned live main frame before every new channel accesses s
       ok: false, error: { code: 'FORBIDDEN' },
     });
     expect(startup.getSettings).toHaveBeenCalledOnce();
+    expect(await startup.handlers.get(DRAFT_RECOVERY_CHANNELS.load)?.(event)).toMatchObject({
+      ok: false, error: { code: 'FORBIDDEN' },
+    });
+    expect(startup.loadDrafts).toHaveBeenCalledOnce();
   } finally {
     warn.mockRestore();
   }
 });
 
-it.each(['closed', 'before-quit', 'quit'])(
+it.each(['closed', 'before-quit', 'will-quit', 'quit'])(
   'cancels pending generation on %s before storage closes, with no real provider or OS access', async (reason) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     let resolve!: (value: unknown) => void;
@@ -267,14 +327,14 @@ it.each(['closed', 'before-quit', 'quit'])(
       startup.closeStorage.mockImplementation(() => expect(signal.aborted).toBe(true));
       const close = reason === 'closed'
         ? window.once.mock.calls.find(([name]) => name === 'closed')?.[1]
-        : startup.app.once.mock.calls.find(([name]) => name === reason)?.[1];
+        : [...startup.app.once.mock.calls, ...startup.app.on.mock.calls].find(([name]) => name === reason)?.[1];
       close();
       expect(await result).toMatchObject({ ok: false, error: { code: 'CANCELLED' } });
       expect(signal.aborted).toBe(true);
       expect(startup.closeStorage).toHaveBeenCalledTimes(reason === 'quit' ? 1 : 0);
       if (reason === 'before-quit') {
         expect(await startup.handlers.get(AI_CHANNELS.getSettings)?.(event)).toMatchObject({
-          ok: false, error: { code: 'CANCELLED' },
+          ok: true,
         });
       }
       resolve({ changes: [] });

@@ -1,9 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-import { AI_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
+import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
 import type { DesktopApi } from '../shared/desktop-api';
 
 const api: DesktopApi = {
+  drafts: {
+    load: () => ipcRenderer.invoke(DRAFT_RECOVERY_CHANNELS.load),
+    save: (entries, expectedRevision) => ipcRenderer.invoke(DRAFT_RECOVERY_CHANNELS.save, entries, expectedRevision),
+  },
   ai: {
     getSettings: () => ipcRenderer.invoke(AI_CHANNELS.getSettings),
     updateSettings: (update) => ipcRenderer.invoke(AI_CHANNELS.updateSettings, update),

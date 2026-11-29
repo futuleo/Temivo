@@ -19,6 +19,32 @@ function aiFixture(): AiApi {
 }
 
 describe('real library bridge adapter with injected IPC', () => {
+  it('wires the independent recovery DTO/CAS and rejects transport failures without accessing settings', async () => {
+    const ai = aiFixture();
+    const api: DesktopApi = {
+      drafts: {
+        load: vi.fn(async () => ({ ok: true as const, value: { entries: [], revision: 5 } })),
+        save: vi.fn(async (entries, revision) => ({ ok: true as const, value: { entries, revision: revision + 1 } })),
+      },
+      maps: {
+        loadLibrary: vi.fn(), saveLibrary: vi.fn(), list: vi.fn(), get: vi.fn(), save: vi.fn(),
+        delete: vi.fn(), getLinks: vi.fn(), link: vi.fn(), unlink: vi.fn(),
+      },
+      ai, platform: 'fixture', versions: { electron: 'fixture', chrome: 'fixture', node: 'fixture' },
+    };
+    const ports = createWorkspacePorts(api);
+    expect(await ports.loadDrafts()).toEqual({ entries: [], revision: 5 });
+    expect(await ports.saveDrafts([], 5)).toEqual({ entries: [], revision: 6 });
+    expect(api.drafts.save).toHaveBeenCalledWith([], 5);
+    vi.mocked(api.drafts.load).mockRejectedValueOnce(new Error('/synthetic-private-path'));
+    await expect(ports.loadDrafts()).rejects.toMatchObject({
+      code: 'IPC_ERROR', message: expect.not.stringContaining('private'),
+    });
+    expect(api.maps.loadLibrary).not.toHaveBeenCalled();
+    expect(api.maps.saveLibrary).not.toHaveBeenCalled();
+    expect(ai.getSettings).not.toHaveBeenCalled();
+    expect(ai.updateSettings).not.toHaveBeenCalled();
+  });
   it('passes full rich snapshots and storage revisions through the actual library contract', async () => {
     const library = createMapLibrary([createTopicMap('map', 'root', 'Topic')]);
     const loadLibrary = vi.fn(async () => ({ ok: true as const, value: { library, revision: 12 } }));
@@ -76,6 +102,10 @@ describe('real library bridge adapter with injected IPC', () => {
       return { ok: true, value: [{ kind: 'upsert', nodeId: 'branch', parentId: 'root', text: 'Injected branch', description: 'Fixture response' }] };
     });
     const api: DesktopApi = {
+      drafts: {
+        load: vi.fn(async () => ({ ok: true as const, value: { revision: 0, entries: [] } })),
+        save: vi.fn(async (entries, revision) => ({ ok: true as const, value: { revision: revision + 1, entries } })),
+      },
       maps: {
         loadLibrary: vi.fn<MindMapsApi['loadLibrary']>(async () => ({ ok: true, value: snapshot })),
         saveLibrary: vi.fn<MindMapsApi['saveLibrary']>(async (library, expectedRevision) => {

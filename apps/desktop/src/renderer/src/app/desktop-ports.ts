@@ -29,6 +29,8 @@ export function createLibraryPorts(maps: Pick<MindMapsApi, 'loadLibrary' | 'save
 export function createWorkspacePorts(api: DesktopApi, newId: () => string = () => crypto.randomUUID()): WorkspacePorts {
   return {
     ...createLibraryPorts(api.maps),
+    loadDrafts: () => invokeBridge(() => api.drafts.load()),
+    saveDrafts: (entries, expectedRevision) => invokeBridge(() => api.drafts.save(entries, expectedRevision)),
     generate: (request) => invokeBridge(() => api.ai.generate(request)),
     cancel: async (mapId, sequence) => { await invokeBridge(() => api.ai.cancelGeneration(mapId, sequence)); },
     newId,

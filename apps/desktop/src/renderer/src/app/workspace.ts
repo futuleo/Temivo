@@ -13,9 +13,11 @@ import {
   createNodeDraft, draftEdit, isDraftDirty, nodeFields, nodeFingerprint, parentChoices, visibleDepth,
 } from '../entities/map';
 import type { NodeDraft, NodeFields } from '../entities/map';
-import type { LibrarySnapshot } from '../../../shared/desktop-api';
+import type { LibrarySnapshot, RecoveryEntry } from '../../../shared/desktop-api';
+import { DraftRecovery } from './draft-recovery';
+import type { RecoveryConflict, RecoveryPorts, RecoveryState } from './draft-recovery';
 
-export interface WorkspacePorts {
+export interface WorkspacePorts extends RecoveryPorts {
   load(): Promise<LibrarySnapshot>;
   save(library: MapLibrary, expectedRevision: number): Promise<LibrarySnapshot>;
   generate(request: GenerationRequest): Promise<readonly GenerationChange[]>;
@@ -30,11 +32,7 @@ export class DesktopPortError extends Error {
   }
 }
 
-export interface DraftEntry {
-  readonly mapId: string;
-  readonly nodeId: string;
-  readonly draft: NodeDraft;
-}
+export type DraftEntry = RecoveryEntry;
 
 export interface ProposalEntry {
   readonly pending: PendingGenerationConflicts;
@@ -61,6 +59,7 @@ export interface WorkspaceState {
   readonly proposals: ReadonlyMap<string, ProposalEntry>;
   readonly generation: GenerationRequest | null;
   readonly generationStatus: string | null;
+  readonly recovery: RecoveryState;
 }
 
 function draftKey(mapId: string, nodeId: string): string {
@@ -77,12 +76,60 @@ export class Workspace {
     storageConflict: false, error: null, saveError: null, page: 'library',
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
     expandedWorlds: [], drafts: new Map(), proposals: new Map(), generation: null, generationStatus: null,
+    recovery: { status: 'loading', error: null, conflicts: [], retained: [] },
   };
   private readonly listeners = new Set<() => void>();
   private loadTask: Promise<void> | null = null;
   private saveTask: Promise<boolean> | null = null;
+  private readonly recovery: DraftRecovery;
+  private readonly appliedDrafts = new Map<string, { entry: DraftEntry }>();
 
-  constructor(private readonly ports: WorkspacePorts) {}
+  constructor(private readonly ports: WorkspacePorts) {
+    this.recovery = new DraftRecovery(ports, (entries) => this.restoreDrafts(entries),
+      (recovery) => this.update({ recovery }));
+  }
+
+  private restoreDrafts(entries: ReadonlyMap<string, DraftEntry>): void {
+    const drafts = new Map(this.state.drafts);
+    for (const [key, entry] of drafts) {
+      if (isDraftDirty(entry.draft) && !entries.has(key) && !this.appliedDrafts.has(key)) {
+        const document = this.state.library?.documents.find((item) => item.map.id === entry.mapId);
+        if (document?.map.nodes.some((node) => node.id === entry.nodeId)) {
+          drafts.set(key, { ...entry, draft: createNodeDraft(document, entry.nodeId) });
+        } else drafts.delete(key);
+      }
+    }
+    for (const [key, entry] of entries) {
+      if (!this.appliedDrafts.has(key)) drafts.set(key, entry);
+    }
+    this.update({ drafts });
+  }
+
+  private checkpointDrafts(): void {
+    const entries = new Map<string, DraftEntry>();
+    for (const [key, entry] of this.state.drafts) {
+      const applied = this.appliedDrafts.get(key);
+      if (isDraftDirty(entry.draft)) {
+        entries.set(key, applied ? { ...entry, draft: {
+          ...entry.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
+        } } : entry);
+      } else if (applied) entries.set(key, applied.entry);
+    }
+    this.recovery.replace([...entries.values()]);
+  }
+
+  readonly retryDraftRecovery = (): Promise<boolean> => this.recovery.retry();
+  readonly flushDraftRecovery = (): Promise<boolean> => this.recovery.flush();
+  resolveDraftRecovery(conflicts: readonly RecoveryConflict[], choice: 'local' | 'stored'): boolean {
+    if (this.state.saving || this.appliedDrafts.size > 0) {
+      this.update({ error: 'Save or explicitly reload applied library changes before resolving draft recovery.' });
+      return false;
+    }
+    const resolved = this.recovery.resolve(conflicts, choice);
+    if (!resolved) this.update({ error: 'The draft comparison changed. Review the latest versions before confirming.' });
+    return resolved;
+  }
+  hasUnbackedDrafts(): boolean { return this.state.recovery.status !== 'backed-up'; }
 
   readonly getSnapshot = (): WorkspaceState => this.state;
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -92,13 +139,16 @@ export class Workspace {
 
   private update(patch: Partial<WorkspaceState>): void {
     this.state = { ...this.state, ...patch };
+    if (patch.drafts) this.checkpointDrafts();
     for (const listener of this.listeners) listener();
   }
 
   readonly initialize = (): Promise<void> => {
-    if (this.state.library) return Promise.resolve();
+    const recovery = this.recovery.initialize();
     if (this.loadTask) return this.loadTask;
-    this.loadTask = this.loadInitial().finally(() => { this.loadTask = null; });
+    if (this.state.library) return recovery.then(() => undefined);
+    this.loadTask = Promise.all([this.loadInitial(), recovery]).then(() => undefined)
+      .finally(() => { this.loadTask = null; });
     return this.loadTask;
   };
 
@@ -161,6 +211,7 @@ export class Workspace {
 
   private async persist(): Promise<boolean> {
     const { library, revision } = this.state;
+    const submittedDrafts = new Map(this.appliedDrafts);
     if (!library || revision === null) {
       this.update({ error: 'The library must be loaded before it can be saved.' });
       return false;
@@ -170,7 +221,19 @@ export class Workspace {
     this.update({ saving: true, saveError: null });
     try {
       const snapshot = await this.ports.save(library, revision);
-      this.update({ revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
+      const drafts = new Map(this.state.drafts);
+      for (const [key, applied] of submittedDrafts) {
+        if (this.appliedDrafts.get(key) !== applied) continue;
+        if (!library.documents.find((document) => document.map.id === applied.entry.mapId)
+          ?.map.nodes.some((node) => node.id === applied.entry.nodeId)) {
+          const current = drafts.get(key) ?? applied.entry;
+          drafts.set(key, { ...current, draft: {
+            ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
+          } });
+        }
+        this.appliedDrafts.delete(key);
+      }
+      this.update({ drafts, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
       return true;
     } catch (error) {
       this.update({
@@ -189,6 +252,12 @@ export class Workspace {
     try {
       const snapshot = await this.ports.load();
       const drafts = new Map(this.state.drafts);
+      for (const [key, applied] of this.appliedDrafts) {
+        const current = drafts.get(key) ?? applied.entry;
+        drafts.set(key, { ...current, draft: {
+          ...current.draft, original: applied.entry.draft.original, base: applied.entry.draft.base,
+        } });
+      }
       for (const document of this.state.library?.documents ?? []) {
         const remote = snapshot.library.documents.find((item) => item.map.id === document.map.id);
         for (const node of document.map.nodes) {
@@ -203,6 +272,7 @@ export class Workspace {
           drafts.set(key, { mapId: document.map.id, nodeId: node.id, draft: { ...local, original } });
         }
       }
+      this.appliedDrafts.clear();
       this.update({ drafts, proposals: new Map(), generationStatus: null });
       this.setLibrary(snapshot.library);
       this.update({ revision: snapshot.revision, loading: false, dirty: false, storageConflict: false, saveError: null });
@@ -299,13 +369,23 @@ export class Workspace {
   }
 
   resetDraft(mapId: string, nodeId: string): void {
+    if (this.appliedDrafts.has(draftKey(mapId, nodeId))) {
+      this.update({ error: 'Save the applied changes before resetting their recovery draft.' });
+      return;
+    }
     const document = this.state.library?.documents.find((item) => item.map.id === mapId);
     if (!document?.map.nodes.some((node) => node.id === nodeId)) return;
     const key = draftKey(mapId, nodeId);
+    this.recovery.remove(mapId, nodeId);
     this.update({ drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) }) });
   }
 
   discardDraft(mapId: string, nodeId: string): void {
+    if (this.appliedDrafts.has(draftKey(mapId, nodeId))) {
+      this.update({ error: 'Save the applied changes before discarding their recovery draft.' });
+      return;
+    }
+    this.recovery.remove(mapId, nodeId);
     const drafts = new Map(this.state.drafts);
     drafts.delete(draftKey(mapId, nodeId));
     this.update({ drafts });
@@ -328,6 +408,12 @@ export class Workspace {
       const next = library.documents.find((item) => item.map.id === mapId);
       if (!next) throw new Error('This map is no longer available. Your draft has been kept.');
       const key = draftKey(mapId, nodeId);
+      const previous = this.appliedDrafts.get(key);
+      this.appliedDrafts.set(key, {
+        entry: { mapId, nodeId, draft: previous ? {
+          ...draft, original: previous.entry.draft.original, base: previous.entry.draft.base,
+        } : draft },
+      });
       this.setLibrary(library);
       this.update({
         drafts: new Map(this.state.drafts).set(key, { mapId, nodeId, draft: createNodeDraft(next, nodeId) }),

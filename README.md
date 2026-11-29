@@ -200,8 +200,28 @@ available in All Maps regardless of how it was reached.
 
 Node drafts are retained while navigating, during asynchronous generation/saves, and after
 failures. Draft recovery is visible below the current page, including text from a deleted node.
-Drafts are **session-only** until applied: do not close the app with unapplied edits. The renderer
-registers a close guard for pending local work. A failed CAS never swaps in remote data or retries a
+Node drafts have a separate main-process `node-drafts.sqlite` checkpoint (format v1, independent
+CAS revision, SQLite WAL transactions with `synchronous=FULL`). Only node identities, typed fields,
+original fields and their comparison fingerprint are stored; no provider forms, keys, generation
+jobs or proposal receipts. Backups are serialized/coalesced independently of library saves.
+**Backed up** means the latest checkpoint was acknowledged durably; pending/failed updates can
+still be lost in a crash. SQLite interruption leaves the previous or next complete transaction,
+not a partial checkpoint. The format is validated and bounded to 8 MiB / 10,000 entries; corrupt,
+unversioned nonempty and unsupported stores are never reset or treated as empty.
+
+Startup merges recovery without replacing newer typing. Recovered fields never automatically
+apply to saved maps; changed nodes require the existing explicit comparison/overwrite confirmation,
+and missing identities remain available for manual copying. Applied drafts leave recovery only
+after the library save succeeds; reset/discard checkpoint removals must also be acknowledged.
+Failures keep local editing available and offer **Retry draft backup**. Multiwindow checkpoint CAS
+conflicts reload/merge disjoint edits and require explicit field comparison for overlapping edits
+or removals; neither window silently overwrites the other's draft checkpoint.
+
+The renderer registers a close guard until the latest recovery checkpoint is acknowledged, while
+retaining independent library, provider-form and AI proposal guards. A close attempt requests a
+flush and offers keeping the window open (default) or explicitly closing without saving; pending
+work is not claimed crash-safe. Undo/Redo and recovery of structural changes are not implemented.
+A failed library CAS never swaps in remote data or retries a
 stale snapshot with a newer revision. Explicitly reloading retains local node fields as drafts, but requires confirming
 the loss of unsaved structural changes, titles, links and collection changes.
 
@@ -219,7 +239,8 @@ before/after proposals with selectable approval. If an automatic response would 
 typed node draft or structurally alter its ancestry, that response is rejected without changing
 saved content; apply/reset the draft and regenerate to obtain protected proposals. Unchanged
 saved expansion content is reused. Canceling ignores late responses, and stale generations or
-approvals never rebase over newer work. Proposal receipts and form drafts are session-only.
+approvals never rebase over newer work. Proposal receipts and provider forms are session-only;
+node drafts use the independent recovery checkpoint described above.
 
 Renderer verification uses injected callback/IPC fixtures, pure state tests and React server
 rendering. These checks do not start Electron, a browser/dev server, sockets, real provider requests,

@@ -8,6 +8,7 @@ import { SettingsPage } from '../pages/settings';
 import { ConfirmDialog, Modal, NameDialog, Notice } from '../shared/ui';
 import { LibraryNav } from '../widgets/library-nav';
 import type { Workspace } from './workspace';
+import { protectWorkspaceClose } from './workspace-close';
 
 type Dialog =
   | { kind: 'name'; title: string; label: string; value?: string; submitLabel: string; onSubmit: (value: string) => void }
@@ -29,16 +30,11 @@ export function WorkspaceView({
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationId = useId();
   const drafts = [...state.drafts.values()].filter((entry) => isDraftDirty(entry.draft));
-  const hasUnsaved = state.dirty || drafts.length > 0 || settings.dirty || settings.saving || state.generation !== null || state.proposals.size > 0;
   useEffect(() => {
     void workspace.initialize();
   }, [workspace]);
-  useEffect(() => {
-    if (!hasUnsaved) return;
-    const protectDrafts = (event: BeforeUnloadEvent) => { event.preventDefault(); };
-    window.addEventListener('beforeunload', protectDrafts);
-    return () => window.removeEventListener('beforeunload', protectDrafts);
-  }, [hasUnsaved]);
+  useEffect(() => protectWorkspaceClose(window, workspace, () => settings.dirty || settings.saving),
+    [workspace, settings.dirty, settings.saving]);
 
   const library = state.library;
   if (!library) {
@@ -59,7 +55,7 @@ export function WorkspaceView({
   const rename = (id: string) => name('Rename map', 'Map title', 'Rename map', (value) => workspace.renameMap(id, value), library.documents.find((item) => item.map.id === id)?.map.title);
   const organize = (id: string) => setDialog({ kind: 'memberships', mapId: id });
   const create = () => setDialog({ kind: 'create-map', initialTopic: '' });
-  const deleteMap = (id: string) => confirm('Delete this map?', <><p>This deletes the map and its nodes, and removes incoming links and collection memberships.</p><p>Other maps, including worlds linked from this map, will not be deleted. Unapplied node drafts are kept in this session.</p></>, 'Delete map', () => workspace.deleteMap(id));
+  const deleteMap = (id: string) => confirm('Delete this map?', <><p>This deletes the map and its nodes, and removes incoming links and collection memberships.</p><p>Other maps, including worlds linked from this map, will not be deleted. Unapplied node drafts remain in recovery; check their backup status before closing.</p></>, 'Delete map', () => workspace.deleteMap(id));
 
   return (
     <div className={`app-shell ${state.page === 'world' ? 'world-shell' : ''} ${state.page === 'world' && !navigationOpen ? 'navigation-closed' : ''}`}>
@@ -77,6 +73,40 @@ export function WorkspaceView({
           </div>
         </div>
         <div className="global-notices">
+          <Notice tone={state.recovery.error ? 'error' : undefined}>
+            <div className="section-heading"><span role="status">{state.recovery.status === 'backed-up'
+              ? 'Node draft recovery is backed up on this device'
+              : state.recovery.status === 'loading' ? 'Loading node draft recovery…'
+                : state.recovery.status === 'saving' ? 'Backing up node drafts… Keep this window open'
+                  : state.recovery.status === 'pending' ? 'Node draft backup pending · Keep this window open'
+                    : state.recovery.error}</span>
+              {state.recovery.status === 'failed' && <button type="button" onClick={() => void workspace.retryDraftRecovery()}>Retry draft backup</button>}
+            </div>
+            {state.recovery.retained.map((entry) => <details key={JSON.stringify([entry.mapId, entry.nodeId])}>
+              <summary>Draft removal not yet backed up: {entry.draft.fields.text || 'Untitled draft'}</summary>
+              <p className="help">These previous fields remain available for copying until the reset or discard is durably acknowledged. A failed removal can leave the previous checkpoint recoverable after restart.</p>
+              <label className="field">Previous node text<textarea readOnly value={entry.draft.fields.text} /></label>
+              <label className="field">Previous description<textarea readOnly value={entry.draft.fields.description} /></label>
+              <label className="field">Previous AI instructions<textarea readOnly value={entry.draft.fields.instructions} /></label>
+              <p>Depth {entry.draft.fields.depth}; detail {entry.draft.fields.detail}</p>
+            </details>)}
+            {state.recovery.conflicts.length > 0 && <div>
+              {state.recovery.conflicts.map((conflict) => <article key={conflict.key} className="comparison">
+                {([['THIS WINDOW', conflict.local], ['STORED CHECKPOINT', conflict.stored]] as const).map(([label, value]) => {
+                  if (!value) return <div key={label}><strong>{label}</strong><p>Draft removed</p></div>;
+                  return <div key={label}><strong>{label}</strong><p className="help">Map {value.mapId}; node {value.nodeId}</p>
+                    <label className="field">Node text<textarea readOnly value={value.draft.fields.text} /></label>
+                    <label className="field">Description<textarea readOnly value={value.draft.fields.description} /></label>
+                    <label className="field">AI instructions<textarea readOnly value={value.draft.fields.instructions} /></label>
+                    <p>Depth {value.draft.fields.depth}; detail {value.draft.fields.detail}</p></div>;
+                })}
+              </article>)}
+              <div className="actions">
+                <button type="button" disabled={state.saving || state.dirty} onClick={() => confirm('Keep this window’s conflicting drafts?', <p>The compared drafts from this window replace the stored versions. Other recovered drafts are retained. Nothing is applied to the library.</p>, 'Keep this window’s versions', () => workspace.resolveDraftRecovery(state.recovery.conflicts, 'local'))}>Keep this window’s versions…</button>
+                <button type="button" disabled={state.saving || state.dirty} onClick={() => confirm('Use the stored conflicting drafts?', <p>The compared stored versions replace this window’s conflicting drafts. Copy local fields first if needed. Nothing is applied to the library.</p>, 'Use stored versions', () => workspace.resolveDraftRecovery(state.recovery.conflicts, 'stored'))}>Use stored versions…</button>
+              </div>
+            </div>}
+          </Notice>
           {state.error && <Notice tone="error"><div className="section-heading"><span>{state.error}</span><button type="button" onClick={() => workspace.clearError()} aria-label="Dismiss error">Dismiss</button></div></Notice>}
           {state.saveError && <Notice tone="error"><p>{state.saveError} Local changes and typed drafts have not been replaced.</p>{state.storageConflict && <><p>Reloading keeps editable node text as drafts, but discards unsaved structural changes, titles, links and collection changes. There is no automatic overwrite.</p><div className="actions"><button type="button" disabled={state.loading} onClick={() => confirm('Reload the saved library?', <p>Your local node fields will remain as drafts for review. Unsaved map titles, deletions, links, collection and hierarchy changes will be discarded. Keep this window open if you need to record those changes first.</p>, 'Reload saved version', () => void workspace.reloadSaved())}>Reload saved version…</button></div></>}</Notice>}
           {state.generationStatus && <Notice><div className="section-heading"><span>{state.generationStatus}</span>{state.generation && <button type="button" onClick={() => void workspace.cancelGeneration()}>Cancel generation</button>}</div></Notice>}
@@ -106,7 +136,7 @@ export function WorkspaceView({
             onReset: () => confirm('Reset this node draft?', <p>Your unapplied edits will be replaced with this node's current saved fields.</p>, 'Reset draft', () => workspace.resetDraft(document.map.id, node.id)),
             onReparent: (parentId) => workspace.reparent(document.map.id, node.id, parentId),
             onAddChild: () => name('Add a child node', 'Node text', 'Add child', (text) => workspace.addNode(document.map.id, node.id, text)),
-            onDelete: () => confirm('Delete this subtree?', <><p>This removes {document.map.nodes.length - parentChoices(document, node.id).length} nodes, including this node and all saved descendants. This is separate from changing depth.</p><p>Linked worlds stay in All Maps. Unapplied drafts are kept in this session.</p></>, 'Delete subtree', () => workspace.deleteNode(document.map.id, node.id)),
+            onDelete: () => confirm('Delete this subtree?', <><p>This removes {document.map.nodes.length - parentChoices(document, node.id).length} nodes, including this node and all saved descendants. This is separate from changing depth.</p><p>Linked worlds stay in All Maps. Unapplied drafts remain in recovery; check backup status before closing.</p></>, 'Delete subtree', () => workspace.deleteNode(document.map.id, node.id)),
             onGenerate: (mode) => void workspace.generate(document.map.id, node.id, mode),
             onSettings: () => workspace.showSettings(),
           } : null}
@@ -124,7 +154,7 @@ export function WorkspaceView({
             onAccept: () => confirm('Apply selected AI proposals?', <p>Selected proposals replace saved content. Unselected proposals will be discarded. Typed node drafts remain available for your review.</p>, 'Apply selected proposals', () => { workspace.approveProposals(document.map.id); }),
             onReject: () => workspace.dismissProposals(document.map.id),
           } : null} />}
-        {drafts.length > 0 && <details className="draft-recovery"><summary>Unapplied node drafts ({drafts.length})</summary><p className="help">These drafts stay here while you navigate. Apply them to save; they are not stored across app restarts. Drafts for deleted nodes are retained below for manual recovery.</p>
+        {drafts.length > 0 && <details className="draft-recovery"><summary>Unapplied node drafts ({drafts.length})</summary><p className="help">Backed-up node drafts return after restart, without changing saved maps. Pending or failed backups are only in this window. Apply recovered drafts explicitly; drafts for deleted nodes remain below for manual copying. Undo/Redo is not available yet.</p>
           {drafts.map((entry) => {
             const live = library.documents.find((item) => item.map.id === entry.mapId)?.map.nodes.some((item) => item.id === entry.nodeId);
             return <article key={JSON.stringify([entry.mapId, entry.nodeId])}><strong>{entry.draft.fields.text || 'Untitled draft'}</strong>

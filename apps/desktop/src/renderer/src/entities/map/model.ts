@@ -1,12 +1,7 @@
-import type { GenerationContext, MapDocument, MindMapNode, NodeEdit } from '@temivo/core';
+import type { MapDocument, MindMapNode, NodeEdit } from '@temivo/core';
+import type { RecoveryFields } from '../../../../shared/desktop-api';
 
-export interface NodeFields {
-  readonly text: string;
-  readonly description: string;
-  readonly instructions: string;
-  readonly detail: GenerationContext['detail'];
-  readonly depth: string;
-}
+export type NodeFields = RecoveryFields;
 
 export interface NodeDraft {
   readonly fields: NodeFields;

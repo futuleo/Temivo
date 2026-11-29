@@ -10,6 +10,8 @@ import { AiProviderTransport } from './ai-provider-transport';
 import { AiSettingsStore } from './ai-settings-store';
 import { registerMindMapIpc } from './mind-map-ipc';
 import { SqliteMindMapRepository } from './mind-map-repository';
+import { DraftRecoveryStore } from './draft-recovery-store';
+import { registerDraftRecoveryIpc } from './draft-recovery-ipc';
 
 const rendererDevUrl = process.env['ELECTRON_RENDERER_URL'];
 const ownedWindows = new Set<BrowserWindow>();
@@ -38,6 +40,26 @@ function createMainWindow(): void {
   });
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
+  contents.on('will-prevent-unload', (event) => {
+    // The renderer flushes pending checkpoints but continues guarding until acknowledged.
+    if (!ownedWindows.has(mainWindow) || mainWindow.isDestroyed() || contents.isDestroyed()) return;
+    const frame = contents.mainFrame;
+    try {
+      const response = dialog.showMessageBoxSync(mainWindow, {
+        type: 'warning',
+        title: 'Work is not saved yet',
+        message: 'Keep this window open to finish saving.',
+        detail: 'Draft recovery may still be pending or failed. Applied changes, AI proposals and provider forms have separate save guards. Closing now can lose unacknowledged work.',
+        buttons: ['Keep open', 'Close without saving'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response === 1 && ownedWindows.has(mainWindow) && !mainWindow.isDestroyed() &&
+        !contents.isDestroyed() && contents.mainFrame === frame) event.preventDefault();
+    } catch {
+      console.error('Close confirmation failed. The window remains protected.');
+    }
+  });
 
   // Never open new Electron windows from content; hand http(s) links to the system browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -68,16 +90,22 @@ void app.whenReady().then(() => {
     event.senderFrame !== null && event.senderFrame === event.sender.mainFrame &&
     [...ownedWindows].some((window) => !window.isDestroyed() && window.webContents === event.sender);
   registerMindMapIpc(repository, isTrustedSender);
+  const drafts = new DraftRecoveryStore(join(dataDirectory, 'node-drafts.sqlite'));
+  registerDraftRecoveryIpc(drafts, isTrustedSender);
   ai = registerAiIpc({
     repository,
     settings: new AiSettingsStore(join(dataDirectory, 'ai-settings.json'), createAiKeyCodec(safeStorage, process.platform)),
     transport: new AiProviderTransport({ fetch: globalThis.fetch }),
     createId: randomUUID,
   }, isTrustedSender);
-  app.once('before-quit', () => ai?.dispose());
+  app.on('before-quit', () => {
+    for (const window of ownedWindows) ai?.cancelOwner(window.webContents);
+  });
+  app.once('will-quit', () => ai?.dispose());
   app.once('quit', () => {
     ai?.dispose();
     repository.close();
+    drafts.close();
   });
 
   // The app does not need camera, microphone, notifications, etc. yet.
