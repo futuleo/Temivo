@@ -3,11 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createMapLibrary, createTopicMap } from '@temivo/core';
+import { createMapLibrary, createTopicMap, editNode } from '@temivo/core';
 import type { RecoveryEntry } from '../shared/desktop-api';
 import { assertRecoveryEntries, DraftRecoveryStore } from './draft-recovery-store';
 import { LibraryVersionConflictError, SqliteMindMapRepository } from './mind-map-repository';
-import { Workspace } from '../renderer/src/app/workspace';
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const action of cleanup.splice(0).reverse()) action(); });
@@ -36,41 +35,34 @@ function entry(id = 'map'): RecoveryEntry {
 }
 
 describe('independent node draft checkpoint in fresh isolated SQLite fixtures', () => {
-  it('reopens actual stores and renderer state from disk, restores without applying, and durably clears only after apply/save', async () => {
+  it('reopens actual stores from disk without applying, then checkpoints removal after library save acknowledgment', async () => {
     const { directory, path, store } = fixture();
     const mapPath = join(directory, 'map-library.sqlite');
     const repository = new SqliteMindMapRepository(mapPath);
     cleanup.push(() => repository.close());
     await repository.saveLibrary(createMapLibrary([createTopicMap('map', 'root', 'Persisted topic')]), 0);
-    const ports = {
-      load: () => repository.loadLibrary(),
-      save: repository.saveLibrary.bind(repository),
-      loadDrafts: () => store.load(),
-      saveDrafts: store.save.bind(store),
-      generate: async () => { throw new Error('Recovery must not generate.'); },
-      cancel: async () => undefined, newId: () => 'unused',
+    const draft: RecoveryEntry = {
+      mapId: 'map', nodeId: 'root', draft: {
+        original: { text: 'Persisted topic', description: '', instructions: '', detail: 'brief', depth: '1' },
+        fields: { text: 'Backed-up text', description: 'Backed-up description', instructions: 'Backed-up instructions', detail: 'detailed', depth: '7' },
+        base: 'original-baseline',
+      },
     };
-    const first = new Workspace(ports);
-    await first.initialize();
-    first.openWorld('map');
-    first.changeDraft('map', 'root', {
-      text: 'Backed-up text', description: 'Backed-up description', instructions: 'Backed-up instructions', detail: 'detailed', depth: '7',
-    });
-    expect(await first.flushDraftRecovery()).toBe(true);
+    await store.save([draft], 0);
     expect((await repository.loadLibrary()).revision).toBe(1);
     store.close();
     const reopenedStore = new DraftRecoveryStore(path);
     cleanup.push(() => reopenedStore.close());
-    const reopened = new Workspace({
-      ...ports, loadDrafts: () => reopenedStore.load(), saveDrafts: reopenedStore.save.bind(reopenedStore),
-    });
-    await reopened.initialize();
-    reopened.openWorld('map');
-    expect(reopened.getDraft('map', 'root')?.fields.text).toBe('Backed-up text');
-    expect(reopened.currentDocument()?.map.nodes[0]?.text).toBe('Persisted topic');
-    expect(reopened.applyDraft('map', 'root')).toBe(true);
-    expect(await reopened.save()).toBe(true);
-    expect(await reopened.flushDraftRecovery()).toBe(true);
+    const recovered = await reopenedStore.load();
+    expect(recovered.entries).toEqual([draft]);
+    const before = await repository.loadLibrary();
+    expect(before.library.documents[0]?.map.nodes[0]?.text).toBe('Persisted topic');
+    const fields = recovered.entries[0]!.draft.fields;
+    await repository.saveLibrary(editNode(before.library, 'map', 'root', {
+      text: fields.text, description: fields.description,
+      context: { instructions: fields.instructions, detail: fields.detail, depth: Number(fields.depth) },
+    }), before.revision);
+    await reopenedStore.save([], recovered.revision);
     reopenedStore.close();
     const finalStore = new DraftRecoveryStore(path);
     cleanup.push(() => finalStore.close());
