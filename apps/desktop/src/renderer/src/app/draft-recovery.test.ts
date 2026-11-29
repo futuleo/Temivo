@@ -33,6 +33,22 @@ function setup(overrides: Partial<RecoveryPorts> = {}, initial: readonly Recover
 }
 
 describe('serialized node draft recovery queue using isolated ports', () => {
+  it('resolves an explicit stored removal without resurrecting the local entry or dropping disjoint work', async () => {
+    const { recovery, ports, restore } = setup({}, [entry('base')]);
+    await recovery.initialize();
+    recovery.replace([entry('local'), entry('disjoint', 'other')]);
+    vi.mocked(ports.saveDrafts).mockRejectedValueOnce(new DesktopPortError('VERSION_CONFLICT', 'Remote removal.'));
+    expect(await recovery.flush()).toBe(false);
+    vi.mocked(ports.loadDrafts).mockResolvedValueOnce({ entries: [], revision: 3 });
+    await recovery.retry();
+    expect(recovery.getSnapshot().conflicts).toEqual([{ key: '["map","map"]', local: entry('local'), stored: null }]);
+    expect(recovery.resolve([], 'stored')).toBe(false);
+    expect(recovery.resolve(recovery.getSnapshot().conflicts, 'stored')).toBe(true);
+    expect([...restore.mock.calls.at(-1)![0].values()]).toEqual([entry('disjoint', 'other')]);
+    expect(await recovery.flush()).toBe(true);
+    expect(ports.saveDrafts).toHaveBeenLastCalledWith([entry('disjoint', 'other')], 3);
+    expect(recovery.getSnapshot()).toMatchObject({ status: 'backed-up', conflicts: [], retained: [] });
+  });
   it('retains a newer removal when an older empty checkpoint acknowledges and the newer empty write fails', async () => {
     const older = deferred<RecoverySnapshot>();
     const { recovery, ports } = setup({

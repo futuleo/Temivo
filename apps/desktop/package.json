@@ -8,8 +8,13 @@
     "dev": "install-electron && electron-vite dev",
     "build": "electron-vite build",
     "start": "install-electron && electron-vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json --composite false && tsc --noEmit -p tsconfig.web.json --composite false",
-    "test": "vitest run"
+    "typecheck": "tsc --noEmit -p tsconfig.node.json --composite false && tsc --noEmit -p tsconfig.web.json --composite false && tsc --noEmit -p tsconfig.storybook.json",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:components": "vitest run --project storybook --project browser-input",
+    "test:coverage": "vitest run --coverage",
+    "storybook:build": "storybook build --disable-telemetry --output-dir storybook-static",
+    "test:browser:install": "playwright install chromium"
   },
   "dependencies": {
     "@temivo/core": "workspace:*",
@@ -17,12 +22,19 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@storybook/addon-vitest": "10.6.9",
+    "@storybook/react-vite": "10.6.9",
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.2.0",
+    "@vitest/browser": "5.0.5",
+    "@vitest/browser-playwright": "5.0.5",
+    "@vitest/coverage-v8": "5.0.5",
     "electron": "^45.2.1",
     "electron-vite": "^5.0.0",
+    "playwright": "1.65.1",
+    "storybook": "10.6.9",
     "typescript": "catalog:",
     "vite": "^7.3.7",
     "vitest": "catalog:"

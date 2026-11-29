@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  addMap, addNode, createMapLibrary, createTopicMap, editNode, linkMaps, removeMap, removeNode,
+  addMap, addNode, beginGeneration, createMapLibrary, createTopicMap, editNode, linkMaps, removeMap, removeNode,
 } from '@temivo/core';
 import type { GenerationChange, MapLibrary } from '@temivo/core';
 import { createNodeDraft, isDraftDirty, nodeFingerprint, projectNodes } from '../entities/map';
@@ -45,6 +45,100 @@ async function setup(overrides: Partial<WorkspacePorts> = {}, initial = fixture(
 }
 
 describe('renderer workspace with isolated injected ports', () => {
+  it('reports failures before a library exists, does not apply missing drafts, and recovers through explicit initialization', async () => {
+    const load = vi.fn<WorkspacePorts['load']>().mockRejectedValueOnce(null)
+      .mockResolvedValue({ library: fixture(), revision: 0 });
+    const { workspace, ports } = await setup({ load });
+    expect(workspace.getSnapshot().error).toBe('Could not load your library. No data has been replaced.');
+    expect(await workspace.save()).toBe(false);
+    expect(workspace.getSnapshot().error).toContain('must be loaded');
+    expect(workspace.applyDraft('missing', 'missing')).toBe(false);
+    expect(workspace.getSnapshot().error).toContain('no longer available');
+    expect(ports.save).not.toHaveBeenCalled();
+    await workspace.initialize();
+    workspace.openWorld('one');
+    expect(workspace.getSnapshot().error).toBeNull();
+    expect(workspace.currentDocument()?.map.title).toBe('First world');
+  });
+
+  it('keeps local library and drafts when explicit reload fails with a non-Error transport rejection', async () => {
+    const { workspace, ports } = await setup();
+    workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Keep typed text' });
+    const library = workspace.getSnapshot().library;
+    vi.mocked(ports.load).mockRejectedValueOnce('fixture failure');
+    await workspace.reloadSaved();
+    expect(workspace.getSnapshot()).toMatchObject({ loading: false, library, error: 'Reload failed. Your local work has been kept.' });
+    expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Keep typed text');
+    expect(ports.save).not.toHaveBeenCalled();
+    await workspace.flushDraftRecovery();
+  });
+
+  it('prevents changes during reload but keeps typing, then preserves that draft when the pending load completes', async () => {
+    const next = deferred<{ library: MapLibrary; revision: number }>();
+    const { workspace, ports } = await setup();
+    vi.mocked(ports.load).mockReturnValueOnce(next.promise);
+    const reload = workspace.reloadSaved();
+    const before = workspace.getSnapshot().library;
+    workspace.renameMap('one', 'Must not rename while reloading');
+    expect(workspace.getSnapshot().library).toBe(before);
+    expect(workspace.getSnapshot().error).toContain('Wait for the library reload');
+    workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Typing while loading' });
+    next.resolve({ library: fixture(), revision: 2 });
+    await reload;
+    expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Typing while loading');
+    expect(ports.save).not.toHaveBeenCalled();
+    await workspace.flushDraftRecovery();
+  });
+
+  it('rejects results behind a failed concurrent library save while preserving both structural edits and newer drafts', async () => {
+    const response = deferred<readonly GenerationChange[]>();
+    const saving = deferred<{ library: MapLibrary; revision: number }>();
+    const save = vi.fn<WorkspacePorts['save']>()
+      .mockImplementationOnce(async (library, revision) => ({ library, revision: revision + 1 }))
+      .mockImplementationOnce(() => saving.promise);
+    const { workspace, ports } = await setup({ save, generate: vi.fn(() => response.promise) });
+    const generation = workspace.generate('one', 'root', 'expand');
+    await vi.waitFor(() => expect(ports.generate).toHaveBeenCalledOnce());
+    workspace.renameMap('two', 'Local structural change');
+    workspace.selectNode('manual');
+    workspace.changeDraft('one', 'manual', { ...workspace.getDraft('one', 'manual')!.fields, text: 'Unapplied draft' });
+    response.resolve([{ kind: 'upsert', nodeId: 'must-not-apply', parentId: 'root', text: 'Blocked AI result', description: '' }]);
+    saving.reject(new Error('Concurrent library write failed.'));
+    await generation;
+    expect(workspace.currentDocument()?.map.nodes.some((node) => node.id === 'must-not-apply')).toBe(false);
+    expect(workspace.getSnapshot()).toMatchObject({ dirty: true, generation: null });
+    expect(workspace.getSnapshot().library?.documents[1]?.map.title).toBe('Local structural change');
+    expect(workspace.getSnapshot().error).toContain('saving your current work failed');
+    expect(workspace.getDraft('one', 'manual')?.fields.text).toBe('Unapplied draft');
+    await workspace.flushDraftRecovery();
+  });
+
+  it('retains cancellation failure information and ignores a late rejected provider response', async () => {
+    const response = deferred<readonly GenerationChange[]>();
+    const { workspace, ports } = await setup({ generate: vi.fn(() => response.promise), cancel: async () => { throw null; } });
+    const generation = workspace.generate('one', 'root', 'expand');
+    await vi.waitFor(() => expect(ports.generate).toHaveBeenCalledOnce());
+    await workspace.cancelGeneration();
+    expect(workspace.getSnapshot().error).toBe('The provider could not confirm cancellation. Any late result will be ignored.');
+    response.reject(new Error('Late rejected response must not replace the cancellation notice.'));
+    await generation;
+    expect(workspace.getSnapshot().error).toContain('could not confirm cancellation');
+    expect(workspace.getSnapshot().generation).toBeNull();
+    expect(workspace.currentDocument()?.map.nodes).toHaveLength(2);
+  });
+
+  it('reports unfinished saved generation without dispatching and saves a newly created map before optional initial generation', async () => {
+    const unfinished = beginGeneration(fixture(), 'one', 'root', 'expand');
+    const { workspace, ports } = await setup({}, unfinished.library);
+    expect(workspace.getSnapshot().generationStatus).toContain('previous generation did not finish');
+    expect(ports.generate).not.toHaveBeenCalled();
+    await workspace.createMap('Generated new world', true);
+    expect(ports.generate).toHaveBeenCalledOnce();
+    expect(workspace.currentDocument()?.map.title).toBe('Generated new world');
+    expect(workspace.getSnapshot()).toMatchObject({ dirty: false, generation: null, error: null });
+    expect(ports.save).toHaveBeenCalledTimes(3);
+  });
+
   it.each(['constructor', 'toString', '__proto__'])('supports the valid map/node identifier %s throughout navigation and generation', async (id) => {
     let initial = createMapLibrary([createTopicMap(id, id, `World ${id}`), createTopicMap('other-world', 'root', 'Other world')]);
     initial = addNode(initial, id, { id: 'manual', parentId: id, text: 'My branch' });

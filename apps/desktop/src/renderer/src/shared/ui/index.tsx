@@ -28,8 +28,12 @@ export function Modal({
   const titleId = useId();
   useEffect(() => {
     const dialog = ref.current;
+    const previousFocus = dialog?.ownerDocument.activeElement;
     if (dialog && !dialog.open) dialog.showModal();
-    return () => { if (dialog?.open) dialog.close(); };
+    return () => {
+      if (dialog?.open) dialog.close();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
+    };
   }, []);
   return (
     <dialog ref={ref} className="modal" aria-labelledby={titleId} onCancel={(event) => {
@@ -58,11 +62,13 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { cancelRef.current?.focus(); }, []);
   return (
     <Modal title={title} onClose={onClose}>
       <div className="dialog-content">{children}</div>
       <div className="actions dialog-actions">
-        <button type="button" autoFocus onClick={onClose}>Cancel</button>
+        <button ref={cancelRef} type="button" onClick={onClose}>Cancel</button>
         <button type="button" className="danger" onClick={onConfirm}>{confirmLabel}</button>
       </div>
     </Modal>
@@ -88,6 +94,8 @@ export function NameDialog({
   onSubmit: (value: string) => void;
   onClose: () => void;
 }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { inputRef.current?.focus(); }, []);
   return (
     <Modal title={title} onClose={onClose}>
       <form onSubmit={(event) => {
@@ -98,7 +106,7 @@ export function NameDialog({
         if (typeof value === 'string' && value.trim()) onSubmit(value.trim());
       }}>
         {error && <Notice tone="error">{error}</Notice>}
-        <label className="field">{label}<input name="name" defaultValue={initialValue} pattern=".*\S.*" required autoFocus /></label>
+        <label className="field">{label}<input ref={inputRef} name="name" defaultValue={initialValue} pattern=".*\S.*" required /></label>
         <div className="actions dialog-actions">
           <button type="button" onClick={onClose}>Cancel</button>
           <button type="submit" className="primary" disabled={disabled}>{submitLabel}</button>

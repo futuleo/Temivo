@@ -37,6 +37,25 @@ function expectFit(viewport: Viewport, bounds: Rectangle, view: ViewSize) {
 }
 
 describe('finite canvas viewport geometry', () => {
+  it('preserves the null-anchor camera and gesture for content-only saves but cancels when an equal-size forest changes identity', () => {
+    const original = createMapDocument({ id: 'map', title: 'Map', nodes: [
+      { id: 'first', parentId: null, text: 'First' }, { id: 'second', parentId: null, text: 'Second' },
+    ] });
+    let current = canvasViewReducer(createCanvasView(layoutNodes(original, []), null), { type: 'resize', size });
+    current = canvasViewReducer(current, { type: 'pan', delta: { x: 800, y: -400 } });
+    current = canvasViewReducer(current, { type: 'begin', pointerId: 7, point: { x: 100, y: 100 } });
+    const content = { ...original, map: { ...original.map, title: 'Renamed', nodes: original.map.nodes.map((node) => ({ ...node, text: 'New text' })) } };
+    const saved = canvasViewReducer(current, { type: 'sync', layout: layoutNodes(content, []), anchorId: null });
+    expect(saved.viewport).toEqual(current.viewport);
+    expect(saved.gesture).toBe(current.gesture);
+    const renamed = createMapDocument({ id: 'map', title: 'Map', nodes: [
+      { id: 'replacement', parentId: null, text: 'First' }, { id: 'second', parentId: null, text: 'Second' },
+    ] });
+    const geometry = canvasViewReducer(saved, { type: 'sync', layout: layoutNodes(renamed, []), anchorId: null });
+    expect(geometry.gesture).toBeNull();
+    expect(geometry.viewport).toEqual(current.viewport);
+    expect(canvasViewReducer(geometry, { type: 'resize', size })).toBe(geometry);
+  });
   it('fits all content including negative coordinates, centered forests and a tiny resized board', () => {
     const bounds = layout().bounds;
     for (const view of [size, { width: 220, height: 180 }, { width: 1, height: 1 }]) {

@@ -33,7 +33,7 @@ Electron downloads its binary the first time it runs. To fetch it up front, run
 | `pnpm build`     | Build all packages (desktop output: `apps/desktop/out`).    |
 | `pnpm typecheck` | Run strict TypeScript checks for all packages.                |
 | `pnpm lint`      | Lint the repository with ESLint.                              |
-| `pnpm test`      | Run tooling and workspace tests.                             |
+| `pnpm test`      | Run tooling, unit/integration and isolated browser component tests. |
 | `pnpm env:check` | Check required configuration without printing values.        |
 
 To run the production build locally: `pnpm build && pnpm --filter @temivo/desktop start`.
@@ -48,6 +48,93 @@ To run the production build locally: `pnpm build && pnpm --filter @temivo/deskto
   sudo chown root:root node_modules/.pnpm/electron@*/node_modules/electron/dist/chrome-sandbox
   sudo chmod 4755 node_modules/.pnpm/electron@*/node_modules/electron/dist/chrome-sandbox
   ```
+
+## Isolated component tests and coverage
+
+After installing workspace dependencies, install the test browser:
+
+```sh
+pnpm --filter @temivo/desktop test:browser:install
+# On Linux, install Chromium's system dependencies as well:
+pnpm --filter @temivo/desktop exec playwright install --with-deps chromium
+```
+
+`pnpm test` now requires Chromium. Missing browser executables or system dependencies fail the run;
+they are not success-shaped skips. The existing Copilot setup workflow does not install this test
+browser, so run the command above in a fresh cloud/development environment too.
+
+| Command | Scope |
+| --- | --- |
+| `pnpm test:unit` | Tooling plus existing Node unit, injected-controller, SQLite/IPC integration and SSR tests. |
+| `pnpm test:components` | Storybook play tests and trusted Chromium input tests against mounted application components. |
+| `pnpm test:coverage` | Combined unit/component V8 coverage with global and critical-source regression gates. |
+| `pnpm storybook:build` | Telemetry-disabled static catalog in `apps/desktop/storybook-static`. |
+
+The desktop uses separate Vitest `unit`, `storybook` and `browser-input` projects. The
+[official Storybook Vitest addon](https://storybook.js.org/docs/writing-tests/integrations/vitest-addon)
+runs portable play tests in headless Chromium without a running Storybook instance. Browser runs
+use nonpersistent contexts and temporary loopback test listeners, which close when the bounded run
+finishes. The static catalog is browsable through a local HTTP server; it is a component fixture
+catalog, not the Electron application or a production preview.
+
+Stories live in `apps/desktop/stories`, outside the renderer's FSD layers, and import actual
+components, controllers, core operations and production styles. They cover stale recovery
+comparison/apply/reset/discard, failed checkpoint retention and late acknowledgments; mounted
+node drafts across hiding, selection and navigation; canvas card/collapse/link callbacks; proposal
+selection and staleness; and library, collection, structure and provider-form dialogs. Trusted
+browser tests additionally check native Escape/focus restoration, actual descendant bounds after
+Tab focus, non-scrollable clipping, pointer capture/pan cancellation and wheel/camera behavior.
+These are outcome assertions, not snapshot or test-count substitutes.
+
+All browser fixtures use explicit typed fake Electron ports and in-memory CAS state. During tests,
+default bridge operations, renderer fetch/XHR and off-origin browser requests are denied and fail cleanup
+even if a caller catches the rejection. Test/Storybook Vite configurations do not load `.env`
+files or expose environment variables. Tooling telemetry is disabled; there is no Chromatic,
+cloud screenshot upload, live provider request or real Keychain/safeStorage/userData access.
+Fixture provider endpoints and credential text are synthetic and never sent anywhere.
+
+Two red-before regressions found by these tests are fixed: retrying a failed settings load now
+keeps a draft typed before retry, and native dialogs focus their intended Cancel/name control
+after opening and restore a still-connected opener after dismissal.
+
+### Measured source coverage
+
+This testing-stage snapshot uses Vitest/V8 `5.0.5`, with baseline
+`bef35d0b34e23d0d11ff3cfd066ef9b3a8b7bc0f`. It includes every production `src` TypeScript/TSX file,
+not just imported files; only tests and declarations are excluded. Coverage JSON/HTML reports
+are generated in each package's ignored `coverage/` directory. Fully covered files can be omitted
+by the console reporter but remain in `coverage-summary.json`.
+
+| Scope | Statements | Branches | Functions | Lines |
+| --- | --- | --- | --- | --- |
+| Core baseline | 95.03% (612/644) | 89.97% (404/449) | 99.31% (146/147) | 98.91% (547/553) |
+| Core after this stage | 96.58% (622/644) | 92.20% (414/449) | 99.31% (146/147) | 99.45% (550/553) |
+| Desktop baseline | 84.84% (1881/2217) | 81.07% (1414/1744) | 71.72% (449/626) | 89.35% (1620/1813) |
+| Desktop after this stage | 95.51% (2196/2299) | 91.02% (1603/1761) | 97.05% (626/645) | 97.49% (1792/1838) |
+
+Counts are covered/total. Combined Node/browser V8 remapping changes desktop instrumentation
+totals, so raw count deltas are not a like-for-like measure. The passing suite contains 86 core
+and 620 desktop tests, including 24 Storybook plays and 12 trusted browser tests; tooling tests
+run separately in `pnpm test`.
+
+Global floors are core **95/92/99/99** and desktop **95/90/96/97**
+(statements/branches/functions/lines). Focused gates in the desktop Vitest config prevent unrelated
+high-coverage modules masking recovery, workspace, editor, proposal or viewport regressions.
+Renderer recovery measures **98.64/93.26/100/100**, viewport **100/99.28/100/100**, and canvas
+interaction/settings controller **100/100/100/100**. Floors retain modest measured headroom for
+defensive branches rather than blanket-ignoring critical source or asserting artificial 100%.
+
+There remain **22 statements, 35 branch outcomes, 1 function and 3 lines** uncovered in core,
+and **103 statements, 158 branch outcomes, 19 functions and 46 lines** in desktop. Core gaps
+include defensive generation/library validation paths; desktop gaps include workspace guards,
+UI fallback branches, some main-process error/lifecycle paths and the deliberately unlaunched
+`renderer/src/main.tsx` entry. Exact locations are retained in the JSON/HTML reports, including
+the unexecuted entry point; none are removed to inflate coverage.
+
+Fixture browser tests complement the existing unit and temporary-database integration tests.
+They do **not** certify actual Electron startup/display behavior, OS-protected credentials,
+real userData durability, real provider/protocol acceptance, packaging or synchronization.
+Actual application and live-provider acceptance still require the user's separate permission.
 
 ## Architecture
 

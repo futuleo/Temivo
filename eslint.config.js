@@ -5,7 +5,7 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig([
-  globalIgnores(['**/node_modules/', '**/dist/', '**/out/', '**/coverage/']),
+  globalIgnores(['**/node_modules/', '**/dist/', '**/out/', '**/coverage/', '**/storybook-static/', '**/__screenshots__/', '**/.vitest/']),
   js.configs.recommended,
   tseslint.configs.recommended,
   {
@@ -33,13 +33,15 @@ export default defineConfig([
     files: [
       '**/*.{js,mjs,cjs}',
       'apps/desktop/*.ts',
+      'apps/desktop/.storybook/browser-commands.ts',
+      'apps/desktop/.storybook/main.ts',
       'apps/desktop/src/main/**/*.ts',
       'apps/desktop/src/preload/**/*.ts',
     ],
     languageOptions: { globals: globals.node },
   },
   {
-    files: ['apps/desktop/src/renderer/**/*.{ts,tsx}'],
+    files: ['apps/desktop/src/renderer/**/*.{ts,tsx}', 'apps/desktop/stories/**/*.{ts,tsx}', 'apps/desktop/.storybook/{preview,browser.setup}.ts'],
     extends: [reactHooks.configs.flat.recommended],
     languageOptions: { globals: globals.browser },
     rules: {

@@ -54,13 +54,15 @@ export class Settings {
 
   private async load(): Promise<void> {
     const version = this.editVersion;
+    const existingDraft = this.isDirty();
     this.update({ loading: true, error: null });
     try {
       const saved = await this.ports.load();
+      const keepDraft = existingDraft || this.editVersion !== version;
       this.update({
         saved, loading: false, loaded: true,
-        fields: this.editVersion === version ? fromSummary(saved) : this.state.fields,
-        status: this.editVersion === version ? null : 'Saved settings loaded. Your newer form draft has been kept.',
+        fields: keepDraft ? this.state.fields : fromSummary(saved),
+        status: keepDraft ? 'Saved settings loaded. Your newer form draft has been kept.' : null,
       });
     } catch (error) {
       this.update({ loading: false, error: error instanceof Error ? error.message : 'Settings could not be loaded. Your draft has been kept.' });
