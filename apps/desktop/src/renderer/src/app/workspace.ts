@@ -1,13 +1,13 @@
 import {
-  addCollectionMember, addMap, addNode, applyGenerationPlan, approveGenerationConflicts,
-  beginGeneration, createCollection, createTopicMap, editNode, followMapLink, linkMaps,
+  addCollectionMember, addMap, addNode, advanceMapHistory, applyGenerationPlan, applyMapHistory, approveGenerationConflicts,
+  beginGeneration, createCollection, createMapHistory, createTopicMap, editNode, followMapLink, historyLibraryKey, linkMaps,
   navigateBack, navigateToBreadcrumb, planGeneration, reconcileNavigation, removeCollection,
   removeCollectionMember, removeMap, removeNode, renameCollection, renameMap, reparentNode,
-  startNavigation, unlinkMap,
+  recordMapHistory, remapHistoryNode, startNavigation, unlinkMap,
 } from '@temivo/core';
 import type {
   GenerationChange, GenerationMode, GenerationPlan, GenerationRequest, MapDocument, MapLibrary,
-  NavigationPath, PendingGenerationConflicts,
+  IdentityRemapping, MapHistory, NavigationPath, PendingGenerationConflicts,
 } from '@temivo/core';
 import {
   createNodeDraft, draftEdit, isDraftDirty, nodeFields, nodeFingerprint, parentChoices, visibleDepth,
@@ -61,6 +61,9 @@ export interface WorkspaceState {
   readonly generation: GenerationRequest | null;
   readonly generationStatus: string | null;
   readonly recovery: RecoveryState;
+  readonly undoLabel: string | null;
+  readonly redoLabel: string | null;
+  readonly historyNotice: string | null;
 }
 
 function draftKey(mapId: string, nodeId: string): string {
@@ -98,12 +101,15 @@ export class Workspace {
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
     expandedWorlds: [], drafts: new Map(), retainedDraftKeys: new Set(), proposals: new Map(), generation: null, generationStatus: null,
     recovery: { status: 'loading', error: null, conflicts: [], retained: [] },
+    undoLabel: null, redoLabel: null, historyNotice: null,
   };
   private readonly listeners = new Set<() => void>();
   private loadTask: Promise<void> | null = null;
   private saveTask: Promise<boolean> | null = null;
   private readonly recovery: DraftRecovery;
   private readonly appliedDrafts = new Map<string, { entry: DraftEntry }>();
+  private history: MapHistory | null = null;
+  private navigationMemory: NavigationPath | null = null;
 
   constructor(private readonly ports: WorkspacePorts) {
     this.recovery = new DraftRecovery(ports, (entries) => this.restoreDrafts(entries),
@@ -183,6 +189,7 @@ export class Workspace {
     this.update({ loading: true, error: null });
     try {
       const snapshot = await this.ports.load();
+      this.history = createMapHistory(snapshot.library);
       const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, entry] of this.state.drafts) {
         if (!draftSourceChanged(snapshot.library, entry)) retainedDraftKeys.delete(key);
@@ -201,15 +208,16 @@ export class Workspace {
   private available(): MapLibrary {
     if (!this.state.library) throw new Error('The library is not loaded.');
     if (this.state.loading) throw new Error('Wait for the library reload before applying changes. Your draft has been kept.');
-    if (this.state.saving) throw new Error('Wait for the current save before changing the library. You can keep typing in your draft.');
+    if (this.state.saving || this.saveTask) throw new Error('Wait for the current save before changing the library. You can keep typing in your draft.');
     if (this.state.storageConflict) throw new Error('Resolve the storage version conflict before applying more library changes. Your drafts are still editable.');
     return this.state.library;
   }
 
-  private setLibrary(library: MapLibrary): void {
-    const path = this.state.path ? reconcileNavigation(library, this.state.path) : null;
-    const drafts = new Map(this.state.drafts);
-    const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
+  private setLibrary(library: MapLibrary, patch: Partial<WorkspaceState> = {}): void {
+    const previousPath = patch.path === undefined ? this.state.path : patch.path;
+    const path = previousPath ? reconcileNavigation(library, previousPath) : null;
+    const drafts = new Map(patch.drafts ?? this.state.drafts);
+    const retainedDraftKeys = new Set(patch.retainedDraftKeys ?? this.state.retainedDraftKeys);
     for (const [key, entry] of drafts) {
       if (!draftSourceChanged(library, entry)) retainedDraftKeys.delete(key);
       else if (isRecoverableDraft(entry, this.state) || this.appliedDrafts.has(key)) retainedDraftKeys.add(key);
@@ -220,16 +228,28 @@ export class Workspace {
       }
     }
     this.update({
+      ...patch,
       library, path, dirty: true, drafts, retainedDraftKeys, error: null,
-      proposals: new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
-      page: this.state.page === 'world' && !path ? 'library' : this.state.page,
+      undoLabel: this.history?.undo.at(-1)?.label ?? null,
+      redoLabel: this.history?.redo.at(-1)?.label ?? null,
+      proposals: patch.proposals ?? new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
+      page: (patch.page ?? this.state.page) === 'world' && !path ? 'library' : patch.page ?? this.state.page,
+      expandedWorlds: (patch.expandedWorlds ?? this.state.expandedWorlds).filter((id) => library.documents.some((document) => document.map.id === id)),
       collectionId: library.collections.some((item) => item.id === this.state.collectionId) ? this.state.collectionId : null,
     });
   }
 
-  private change(operation: (library: MapLibrary) => MapLibrary): boolean {
+  private recordHistory(before: MapLibrary, after: MapLibrary, label: string): void {
+    if (!this.history) throw new Error('Session history is not initialized.');
+    this.history = recordMapHistory(this.history, before, after, label);
+  }
+
+  private change(label: string, operation: (library: MapLibrary) => MapLibrary): boolean {
     try {
-      this.setLibrary(operation(this.available()));
+      const before = this.available();
+      const library = operation(before);
+      this.recordHistory(before, library, label);
+      this.setLibrary(library);
       void this.save();
       return true;
     } catch (error) {
@@ -256,11 +276,16 @@ export class Workspace {
     this.update({ saving: true, saveError: null });
     try {
       const snapshot = await this.ports.save(library, revision);
+      if (snapshot.revision !== revision + 1 || historyLibraryKey(snapshot.library) !== historyLibraryKey(library)) {
+        throw new Error('Unexpected library save acknowledgment. Local content and drafts have been retained.');
+      }
       const drafts = new Map(this.state.drafts);
       const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, applied] of submittedDrafts) {
         if (this.appliedDrafts.get(key) !== applied) continue;
-        if (!hasDraftSource(library, applied.entry)) {
+        const savedDocument = library.documents.find((item) => item.map.id === applied.entry.mapId);
+        if (!hasDraftSource(library, applied.entry) || !savedDocument ||
+          JSON.stringify(nodeFields(savedDocument, applied.entry.nodeId)) !== JSON.stringify(applied.entry.draft.fields)) {
           retainedDraftKeys.add(key);
           const current = drafts.get(key) ?? applied.entry;
           drafts.set(key, { ...current, draft: {
@@ -272,9 +297,13 @@ export class Workspace {
       this.update({ drafts, retainedDraftKeys, revision: snapshot.revision, saving: false, dirty: this.state.library !== library });
       return true;
     } catch (error) {
+      const storageConflict = error instanceof DesktopPortError && error.code === 'VERSION_CONFLICT';
+      if (storageConflict) this.history = createMapHistory(library);
       this.update({
         saving: false, dirty: true,
-        storageConflict: error instanceof DesktopPortError && error.code === 'VERSION_CONFLICT',
+        storageConflict,
+        ...(storageConflict ? { undoLabel: null, redoLabel: null,
+          historyNotice: 'Session Undo/Redo was cleared after a storage conflict. Local content and recovery drafts remain; explicitly reload to reconcile.' } : {}),
         saveError: errorMessage(error, 'Saving failed. Changes remain in this session; retry before closing.'),
       });
       return false;
@@ -319,19 +348,23 @@ export class Workspace {
         }
       }
       this.appliedDrafts.clear();
+      this.history = createMapHistory(snapshot.library);
+      this.navigationMemory = this.state.path;
       this.update({ drafts, retainedDraftKeys, proposals: new Map(), generationStatus: null });
       this.setLibrary(snapshot.library);
-      this.update({ revision: snapshot.revision, loading: false, dirty: false, storageConflict: false, saveError: null });
+      this.update({ revision: snapshot.revision, loading: false, dirty: false, storageConflict: false, saveError: null,
+        historyNotice: 'Session Undo/Redo was cleared by explicit reload. Retained node drafts still require review.' });
     } catch (error) {
       this.update({ loading: false, error: errorMessage(error, 'Reload failed. Your local work has been kept.') });
     }
   }
 
   showLibrary(collectionId: string | null = null): void {
+    this.navigationMemory = null;
     this.update({ page: 'library', collectionId, query: '' });
   }
 
-  showSettings(): void { this.update({ page: 'settings' }); }
+  showSettings(): void { this.navigationMemory = null; this.update({ page: 'settings' }); }
   setQuery(query: string): void { this.update({ query }); }
   clearError(): void { this.update({ error: null }); }
 
@@ -353,6 +386,7 @@ export class Workspace {
   }
 
   private visit(path: NavigationPath): void {
+    this.navigationMemory = path;
     this.update({ path, page: 'world' });
     const document = this.currentDocument();
     if (!document) return;
@@ -455,7 +489,9 @@ export class Workspace {
     }
     try {
       const edit = draftEdit(draft);
-      const library = editNode(this.available(), mapId, nodeId, edit);
+      const before = this.available();
+      const library = editNode(before, mapId, nodeId, edit);
+      this.recordHistory(before, library, 'Apply node fields');
       const next = library.documents.find((item) => item.map.id === mapId);
       if (!next) throw new Error('This map is no longer available. Your draft has been kept.');
       const key = draftKey(mapId, nodeId);
@@ -493,9 +529,11 @@ export class Workspace {
     try {
       const id = this.ports.newId();
       const document = createTopicMap(id, this.ports.newId(), topic);
-      let library = addMap(this.available(), document);
+      const before = this.available();
+      let library = addMap(before, document);
       if (source) library = linkMaps(library, { sourceMapId: source.mapId, sourceNodeId: source.nodeId, targetMapId: id });
       else if (this.state.collectionId) library = addCollectionMember(library, this.state.collectionId, id);
+      this.recordHistory(before, library, source ? 'Create linked world' : 'Create map');
       this.setLibrary(library);
       if (source && this.state.path?.steps.at(-1)?.mapId === source.mapId) this.followWorld(source.nodeId);
       else this.openWorld(id);
@@ -507,24 +545,85 @@ export class Workspace {
     }
   }
 
-  renameMap(mapId: string, title: string): void { this.change((library) => renameMap(library, mapId, title)); }
-  deleteMap(mapId: string): void { this.change((library) => removeMap(library, mapId)); }
-  createCollection(title: string): void { this.change((library) => createCollection(library, this.ports.newId(), title)); }
-  renameCollection(id: string, title: string): void { this.change((library) => renameCollection(library, id, title)); }
-  deleteCollection(id: string): void { this.change((library) => removeCollection(library, id)); }
+  renameMap(mapId: string, title: string): void { this.change('Rename map', (library) => renameMap(library, mapId, title)); }
+  deleteMap(mapId: string): void { this.change('Delete map', (library) => removeMap(library, mapId)); }
+  createCollection(title: string): void { this.change('Create collection', (library) => createCollection(library, this.ports.newId(), title)); }
+  renameCollection(id: string, title: string): void { this.change('Rename collection', (library) => renameCollection(library, id, title)); }
+  deleteCollection(id: string): void { this.change('Delete collection', (library) => removeCollection(library, id)); }
   setMembership(collectionId: string, mapId: string, member: boolean): void {
-    this.change((library) => member ? addCollectionMember(library, collectionId, mapId) : removeCollectionMember(library, collectionId, mapId));
+    this.change(member ? 'Add collection membership' : 'Remove collection membership', (library) => member ? addCollectionMember(library, collectionId, mapId) : removeCollectionMember(library, collectionId, mapId));
   }
   addNode(mapId: string, parentId: string | null, text: string): void {
     const id = this.ports.newId();
-    if (this.change((library) => addNode(library, mapId, { id, parentId, text }))) this.selectNode(id);
+    if (this.change('Add node', (library) => addNode(library, mapId, { id, parentId, text }))) this.selectNode(id);
   }
   reparent(mapId: string, nodeId: string, parentId: string | null): void {
-    if (this.change((library) => reparentNode(library, mapId, nodeId, parentId))) this.selectNode(nodeId);
+    if (this.change('Move subtree', (library) => reparentNode(library, mapId, nodeId, parentId))) this.selectNode(nodeId);
   }
-  deleteNode(mapId: string, nodeId: string): void { this.change((library) => removeNode(library, mapId, nodeId)); }
-  linkWorld(mapId: string, nodeId: string, targetMapId: string): void { this.change((library) => linkMaps(library, { sourceMapId: mapId, sourceNodeId: nodeId, targetMapId })); }
-  detachWorld(mapId: string, nodeId: string): void { this.change((library) => unlinkMap(library, mapId, nodeId)); }
+  deleteNode(mapId: string, nodeId: string): void { this.change('Delete subtree', (library) => removeNode(library, mapId, nodeId)); }
+  linkWorld(mapId: string, nodeId: string, targetMapId: string): void { this.change('Attach world link', (library) => linkMaps(library, { sourceMapId: mapId, sourceNodeId: nodeId, targetMapId })); }
+  detachWorld(mapId: string, nodeId: string): void { this.change('Detach world link', (library) => unlinkMap(library, mapId, nodeId)); }
+
+  private remapHistoryState(identities: IdentityRemapping): Partial<WorkspaceState> {
+    const drafts = new Map(this.state.drafts);
+    const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
+    for (const [key, entry] of this.state.drafts) {
+      const next = remapHistoryNode(identities, entry.mapId, entry.nodeId);
+      if (next.mapId === entry.mapId && next.nodeId === entry.nodeId) continue;
+      const nextKey = draftKey(next.mapId, next.nodeId);
+      const applied = this.appliedDrafts.get(key);
+      const draft = applied ? { ...entry.draft,
+        original: applied.entry.draft.original, base: applied.entry.draft.base,
+      } : entry.draft;
+      // Keep the old orphan copy until the user explicitly discards its recovery entry.
+      drafts.set(key, { ...entry, draft });
+      drafts.set(nextKey, { ...next, draft });
+      if (isRecoverableDraft(entry, this.state) || applied) {
+        retainedDraftKeys.add(key);
+        retainedDraftKeys.add(nextKey);
+      }
+    }
+    const selectedNodes = new Map([...this.state.selectedNodes].map(([mapId, nodeId]) => {
+      const next = remapHistoryNode(identities, mapId, nodeId);
+      return [next.mapId, next.nodeId] as const;
+    }));
+    const expandedNodes = new Map([...this.state.expandedNodes].map(([mapId, ids]) => [
+      identities.maps.get(mapId) ?? mapId, ids.map((id) => remapHistoryNode(identities, mapId, id).nodeId),
+    ] as const));
+    const rememberedPath = this.navigationMemory;
+    const previousPath = rememberedPath ?? this.state.path;
+    const path = previousPath ? { steps: previousPath.steps.map((step, index) => ({
+      mapId: identities.maps.get(step.mapId) ?? step.mapId,
+      viaNodeId: step.viaNodeId === null ? null :
+        remapHistoryNode(identities, previousPath.steps[index - 1]!.mapId, step.viaNodeId).nodeId,
+    })) } : null;
+    this.navigationMemory = rememberedPath ? path : null;
+    return { drafts, retainedDraftKeys, selectedNodes, expandedNodes, path,
+      page: rememberedPath && path && this.state.page !== 'settings' ? 'world' : this.state.page,
+      expandedWorlds: this.state.expandedWorlds.map((id) => identities.maps.get(id) ?? id) };
+  }
+
+  private historyAction(direction: 'undo' | 'redo'): boolean {
+    try {
+      if (this.state.generation) throw new Error('Finish or cancel generation before using Undo/Redo. Typed drafts are retained.');
+      const library = this.available();
+      if (!this.history) throw new Error('Session history is not initialized.');
+      const result = applyMapHistory(this.history, library, direction, () => this.ports.newId());
+      this.history = result.history;
+      this.setLibrary(result.library, {
+        ...this.remapHistoryState(result.identities), proposals: new Map(),
+        generation: null, generationStatus: null, historyNotice: null,
+      });
+      void this.save();
+      return true;
+    } catch (error) {
+      this.update({ error: errorMessage(error, 'Undo/Redo could not be applied. Local content and recovery drafts are retained.') });
+      return false;
+    }
+  }
+
+  readonly undo = (): boolean => this.historyAction('undo');
+  readonly redo = (): boolean => this.historyAction('redo');
 
   private isCurrentGeneration(request: GenerationRequest): boolean {
     return this.state.generation === request;
@@ -561,7 +660,10 @@ export class Workspace {
     try {
       const draft = this.state.drafts.get(draftKey(mapId, nodeId));
       if (draft && isRecoverableDraft(draft, this.state)) throw new Error('Apply the selected node draft before generating.');
-      const begun = beginGeneration(this.available(), mapId, nodeId, mode);
+      const before = this.available();
+      const begun = beginGeneration(before, mapId, nodeId, mode);
+      if (!this.history) throw new Error('Session history is not initialized.');
+      this.history = advanceMapHistory(this.history, before, begun.library);
       request = begun.request;
       this.setLibrary(begun.library);
       this.update({ generation: request, generationStatus: 'Saving generation context…' });
@@ -576,6 +678,7 @@ export class Workspace {
       const plan = planGeneration(current, request, changes);
       this.protectUnappliedDrafts(current, plan);
       const result = applyGenerationPlan(current, plan);
+      this.recordHistory(current, result.library, 'Apply automatic AI content');
       this.setLibrary(result.library);
       const proposals = new Map(this.state.proposals);
       if (result.pendingConflicts) proposals.set(mapId, { pending: result.pendingConflicts, selectedIds: [] });
@@ -612,7 +715,7 @@ export class Workspace {
   approveProposals(mapId: string): boolean {
     const entry = this.state.proposals.get(mapId);
     if (!entry) return false;
-    if (!this.change((library) => approveGenerationConflicts(library, entry.pending, entry.selectedIds))) return false;
+    if (!this.change('Apply selected AI proposals', (library) => approveGenerationConflicts(library, entry.pending, entry.selectedIds))) return false;
     this.dismissProposals(mapId);
     return true;
   }

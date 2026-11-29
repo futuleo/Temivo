@@ -303,6 +303,33 @@ export function requireMetadata(document: MapDocument, nodeId: string): NodeMeta
     invalid('The node metadata does not exist.');
 }
 
+export function documentSnapshotKey(library: MapLibrary, document: MapDocument): string {
+  return JSON.stringify([
+    document.map.id,
+    document.map.title,
+    document.map.nodes.map((node) => [node.id, node.parentId, node.text]),
+    document.revision,
+    document.generationSequence,
+    document.retiredNodeIds,
+    document.nodeMetadata.map((metadata) => [
+      metadata.nodeId, metadata.revision, metadata.description,
+      [metadata.context.instructions, metadata.context.detail, metadata.context.depth],
+      metadata.provenance.kind === 'user' ? ['user'] : [
+        'ai', metadata.provenance.anchorNodeId, metadata.provenance.baselineRevision,
+        metadata.provenance.userEdited,
+        [
+          metadata.provenance.baseline.parentId,
+          metadata.provenance.baseline.text,
+          metadata.provenance.baseline.description,
+        ],
+      ],
+    ]),
+    library.links.filter((link) => link.sourceMapId === document.map.id)
+      .map((link) => [link.sourceNodeId, link.targetMapId])
+      .sort(([a = ''], [b = '']) => a < b ? -1 : a > b ? 1 : 0),
+  ]);
+}
+
 export function replaceDocument(library: MapLibrary, document: MapDocument): MapLibrary {
   const result = {
     ...library,

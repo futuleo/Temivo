@@ -60,6 +60,7 @@ export default defineConfig({
       thresholds: {
         statements: 95, branches: 90, functions: 96, lines: 97,
         'src/renderer/src/app/draft-recovery.ts': { statements: 98, branches: 93, functions: 100, lines: 100 },
+        'src/renderer/src/app/history-shortcuts.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/renderer/src/app/settings.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
         'src/renderer/src/app/workspace.ts': { statements: 92, branches: 86, functions: 99, lines: 95 },
         'src/renderer/src/app/WorkspaceView.tsx': { statements: 92, branches: 86, functions: 92, lines: 96 },

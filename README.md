@@ -105,8 +105,9 @@ after opening and restore a still-connected opener after dismissal.
 
 ### Measured source coverage
 
-This testing-stage snapshot uses Vitest/V8 `5.0.5`, with baseline
-`bef35d0b34e23d0d11ff3cfd066ef9b3a8b7bc0f`. It includes every production `src` TypeScript/TSX file,
+These snapshots use Vitest/V8 `5.0.5`: the component/recovery baseline is
+`bef35d0b34e23d0d11ff3cfd066ef9b3a8b7bc0f`, and safe session history starts from
+`85f73af63cafd80bd5a6b40719a615cb6f0dd245`. They include every production `src` TypeScript/TSX file,
 not just imported files; only tests and declarations are excluded. Coverage JSON/HTML reports
 are generated in each package's ignored `coverage/` directory. Fully covered files can be omitted
 by the console reporter but remain in `coverage-summary.json`.
@@ -114,13 +115,15 @@ by the console reporter but remain in `coverage-summary.json`.
 | Scope | Statements | Branches | Functions | Lines |
 | --- | --- | --- | --- | --- |
 | Core baseline | 95.03% (612/644) | 89.97% (404/449) | 99.31% (146/147) | 98.91% (547/553) |
-| Core after this stage | 96.58% (622/644) | 92.20% (414/449) | 99.31% (146/147) | 99.45% (550/553) |
+| Core after component/recovery stage | 96.58% (622/644) | 92.20% (414/449) | 99.31% (146/147) | 99.45% (550/553) |
+| Core with safe history | 97.58% (849/870) | 93.98% (531/565) | 100% (217/217) | 99.72% (728/730) |
 | Desktop baseline | 84.84% (1881/2217) | 81.07% (1414/1744) | 71.72% (449/626) | 89.35% (1620/1813) |
-| Desktop after this stage | 95.51% (2196/2299) | 91.02% (1603/1761) | 97.05% (626/645) | 97.49% (1792/1838) |
+| Desktop after component/recovery stage | 95.51% (2196/2299) | 91.02% (1603/1761) | 97.05% (626/645) | 97.49% (1792/1838) |
+| Desktop with safe history | 95.79% (2300/2401) | 91.74% (1723/1878) | 97.30% (651/669) | 97.65% (1872/1917) |
 
 Counts are covered/total. Combined Node/browser V8 remapping changes desktop instrumentation
-totals, so raw count deltas are not a like-for-like measure. The passing suite contains 86 core
-and 631 desktop tests, including 24 Storybook plays and 23 trusted browser tests; tooling tests
+totals, so raw count deltas are not a like-for-like measure. The passing suite contains 118 core
+and 668 desktop tests, including 28 Storybook plays and 27 trusted browser tests; tooling tests
 run separately in `pnpm test`.
 
 Global floors are core **95/92/99/99** and desktop **95/90/96/97**
@@ -129,9 +132,15 @@ high-coverage modules masking recovery, workspace, editor, proposal or viewport 
 Renderer recovery measures **98.64/93.26/100/100**, viewport **100/99.28/100/100**, and canvas
 interaction/settings controller **100/100/100/100**. Floors retain modest measured headroom for
 defensive branches rather than blanket-ignoring critical source or asserting artificial 100%.
+Core history measures **100/97.41/100/100** with a **100/97/100/100** per-file floor.
+The app shortcut adapter measures and requires **100/100/100/100**. Workspace history runs through
+the existing guarded controller, whose unchanged floor is **92/86/99/95** and measured coverage
+is **94.49/89.88/100/96.71**. SQLite-backed workspace history integration tests use isolated
+in-memory library and recovery stores; their mixed Node/React types are checked in the existing
+test-only Storybook configuration, without adding Node types to the renderer configuration.
 
-There remain **22 statements, 35 branch outcomes, 1 function and 3 lines** uncovered in core,
-and **103 statements, 158 branch outcomes, 19 functions and 46 lines** in desktop. Core gaps
+There remain **21 statements, 34 branch outcomes, 0 functions and 2 lines** uncovered in core,
+and **101 statements, 155 branch outcomes, 18 functions and 45 lines** in desktop. Core gaps
 include defensive generation/library validation paths; desktop gaps include workspace guards,
 UI fallback branches, some main-process error/lifecycle paths and the deliberately unlaunched
 `renderer/src/main.tsx` entry. Exact locations are retained in the JSON/HTML reports, including
@@ -313,7 +322,7 @@ Formerly dirty or pending-applied drafts whose source is deleted keep explicit o
 intent even when the latest fields equal their original baseline. Their fields, originals and
 comparison fingerprint remain copyable and checkpointed through reload/restart until an explicit
 discard is durably acknowledged. A local delete of an otherwise clean selected node does not
-create draft history.
+create a recovery entry.
 Reload reconciles protected drafts by identity even when their nodes are currently absent locally.
 If a source returns with changed content, the latest draft keeps its real original fields and
 fingerprint, stays editable in recovery, and requires explicit comparison/apply or reset.
@@ -327,10 +336,49 @@ or removals; neither window silently overwrites the other's draft checkpoint.
 The renderer registers a close guard until the latest recovery checkpoint is acknowledged, while
 retaining independent library, provider-form and AI proposal guards. A close attempt requests a
 flush and offers keeping the window open (default) or explicitly closing without saving; pending
-work is not claimed crash-safe. Undo/Redo and recovery of structural changes are not implemented.
+work is not claimed crash-safe. Session history is not durable recovery of structural changes.
 A failed library CAS never swaps in remote data or retries a
 stale snapshot with a newer revision. Explicitly reloading retains local node fields as drafts, but requires confirming
 the loss of unsaved structural changes, titles, links and collection changes.
+
+### Safe session Undo/Redo
+
+The reachable **Session history** toolbar exposes meaningful Undo/Redo action labels.
+**Cmd/Ctrl+Z** undoes and **Cmd/Ctrl+Shift+Z** redoes outside text editors; native input,
+textarea, contenteditable and dialog undo is never intercepted. History retains the last
+**50 applied actions in this window**, including node fields, hierarchy/subtree changes,
+map creation/rename/deletion, world-link attach/detach, flat collections/memberships and
+automatic or explicitly approved AI content applications. A new content change invalidates redo.
+Typing, generation initiation/cancellation, navigation, folding/camera movement, settings and
+recovery reset/discard are not domain history actions. Restart loses both history stacks.
+
+Undo/Redo materializes a fresh guarded inverse against the exact current library, then saves
+with its current storage CAS revision. It never writes an old library snapshot, lowers document
+or node revisions/generation sequences, drops retired identities, restores a generation job
+or resurrects proposal receipts. Every inverse advances document/sequence freshness barriers;
+touched AI content remains user-protected, including restored generated nodes, so a later AI
+rewrite may require explicit proposal review. Generation and storage admission are serialized;
+finish or cancel generation before using history, and late canceled responses remain ignored.
+
+Restoring deleted maps or nodes allocates **new identities**. Parent relationships, incoming and
+outgoing world links (including cycles), memberships, AI anchor/baseline references, retained
+visited-world navigation/selection and subsequent history actions are remapped together.
+Other linked worlds stay independent; undoing a link or a deletion never deletes its target.
+Current navigation is not rewound after the user deliberately navigates elsewhere.
+Node/link/collection ordering is retained during materialization.
+
+Unapplied fields, originals and fingerprints are not history snapshots: dirty/stale drafts
+survive Undo/Redo, typing during saves, failures and identity changes. Restoration keeps a live
+remapped copy of retained draft intent **and its old copyable orphan entry** until explicit
+discard; recovery removal still requires its versioned durable acknowledgment. Only an exact
+library-save acknowledgment can retire corresponding applied recovery intent, never a newer
+draft typed while the submitted inverse is saving.
+
+A failed ordinary write keeps the inverse and corresponding history locally for explicit retry
+at the same storage revision. A CAS conflict **clears session history but retains local content
+and drafts**; explicit reload reconciles with saved data and also clears history. Neither path
+silently retries an old snapshot at a newer revision. Recovery reset/discard itself cannot be
+undone. History never contains provider settings/keys or supplies persistent structural recovery.
 
 Settings offers OpenAI-compatible (including DeepSeek) and native Anthropic protocols. The user
 enters an explicit API **base** URL, model ID and optional write-only key update. No model or
@@ -349,9 +397,11 @@ saved expansion content is reused. Canceling ignores late responses, and stale g
 approvals never rebase over newer work. Proposal receipts and provider forms are session-only;
 node drafts use the independent recovery checkpoint described above.
 
-Renderer verification uses injected callback/IPC fixtures, pure state tests and React server
-rendering. These checks do not start Electron, a browser/dev server, sockets, real provider requests,
-OS credential storage or existing user data. Visual/runtime acceptance is not claimed.
+Node verification uses injected callback/IPC fixtures, pure state tests, isolated SQLite stores
+and React server rendering. Browser component acceptance uses the bounded, network-guarded
+headless harness described above, not the actual desktop app. These checks do not start Electron,
+a persistent/public dev server, real provider requests, OS credential storage or existing user
+data. Actual desktop/runtime acceptance is not claimed.
 
 ### Local persistence
 

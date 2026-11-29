@@ -63,3 +63,8 @@ export {
   startNavigation,
 } from './map-navigation';
 export type { LinkedWorldRow, NavigationPath, NavigationStep } from './map-navigation';
+export {
+  advanceMapHistory, applyMapHistory, createMapHistory, historyLibraryKey, historyNodeKey,
+  recordMapHistory, remapHistoryNode, StaleHistoryError,
+} from './map-history';
+export type { HistoryEntry, IdentityRemapping, MapHistory } from './map-history';

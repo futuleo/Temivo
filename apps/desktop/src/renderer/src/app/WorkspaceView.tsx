@@ -11,6 +11,7 @@ import { LibraryNav } from '../widgets/library-nav';
 import type { Workspace } from './workspace';
 import { isRecoverableDraft } from './workspace';
 import { protectWorkspaceClose } from './workspace-close';
+import { handleHistoryShortcut } from './history-shortcuts';
 
 type Dialog =
   | { kind: 'name'; title: string; label: string; value?: string; submitLabel: string; onSubmit: (value: string) => void }
@@ -42,12 +43,26 @@ export function WorkspaceView({
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationId = useId();
+  const historyHelpId = useId();
   const drafts = [...state.drafts.values()].filter((entry) => isRecoverableDraft(entry, state));
   useEffect(() => {
     void workspace.initialize();
   }, [workspace]);
   useEffect(() => protectWorkspaceClose(window, workspace, () => settings.dirty || settings.saving),
     [workspace, settings.dirty, settings.saving]);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (dialog || state.loading || state.saving || state.storageConflict || state.generation) return;
+      const editable = event.composedPath().some((target) => target instanceof HTMLElement &&
+        (target.isContentEditable || target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]') !== null));
+      handleHistoryShortcut(event, editable, {
+        undo: () => state.undoLabel !== null && workspace.undo(),
+        redo: () => state.redoLabel !== null && workspace.redo(),
+      });
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [workspace, dialog, state.loading, state.saving, state.storageConflict, state.generation, state.undoLabel, state.redoLabel]);
 
   const library = state.library;
   if (!library) {
@@ -81,11 +96,22 @@ export function WorkspaceView({
         <div className={`status-bar ${state.dirty ? 'status-unsaved' : ''}`}>
           <div className="status-leading">{state.page === 'world' && <button type="button" aria-controls={navigationId} aria-expanded={navigationOpen} onClick={() => setNavigationOpen(!navigationOpen)}>{navigationOpen ? 'Hide navigation' : 'Navigation'}</button>}<span role="status"><span className="status-dot" aria-hidden="true" />{state.loading ? 'Reloading saved library…' : state.storageConflict ? 'Version conflict · Local work retained' : state.saving ? 'Saving library…' : state.dirty ? 'Changes kept locally · Not saved yet' : 'All applied changes saved on this device'}</span></div>
           <div className="actions">
+            <div role="toolbar" aria-label="Session history" aria-describedby={historyHelpId} className="actions"
+              title="Last 50 applied actions in this session. Reload and storage conflicts clear history. Typing and recovery resets are separate.">
+              <span id={historyHelpId} className="sr-only">Last 50 applied actions in this session. Reload and storage conflicts clear history. Typing and recovery resets are separate.</span>
+              <button type="button" disabled={disabled || !!state.generation || !state.undoLabel}
+                aria-label={state.undoLabel ? `Undo: ${state.undoLabel}` : 'Undo'}
+                aria-keyshortcuts="Control+Z Meta+Z" onClick={() => workspace.undo()}>Undo{state.undoLabel ? `: ${state.undoLabel}` : ''}</button>
+              <button type="button" disabled={disabled || !!state.generation || !state.redoLabel}
+                aria-label={state.redoLabel ? `Redo: ${state.redoLabel}` : 'Redo'}
+                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" onClick={() => workspace.redo()}>Redo{state.redoLabel ? `: ${state.redoLabel}` : ''}</button>
+            </div>
             {drafts.length > 0 && <span>{drafts.length} unapplied {drafts.length === 1 ? 'draft' : 'drafts'}</span>}
             {state.dirty && !state.storageConflict && <button type="button" disabled={state.saving} onClick={() => void workspace.save()}>Retry save</button>}
           </div>
         </div>
         <div className="global-notices">
+          {state.historyNotice && <Notice>{state.historyNotice}</Notice>}
           <Notice tone={state.recovery.error ? 'error' : undefined}>
             <div className="section-heading"><span role="status">{state.recovery.status === 'backed-up'
               ? 'Node draft recovery is backed up on this device'
@@ -168,7 +194,7 @@ export function WorkspaceView({
             onAccept: () => confirm('Apply selected AI proposals?', <p>Selected proposals replace saved content. Unselected proposals will be discarded. Typed node drafts remain available for your review.</p>, 'Apply selected proposals', () => { workspace.approveProposals(document.map.id); }),
             onReject: () => workspace.dismissProposals(document.map.id),
           } : null} />}
-        {drafts.length > 0 && <details className="draft-recovery"><summary>Unapplied node drafts ({drafts.length})</summary><p className="help">Backed-up node drafts return after restart, without changing saved maps. Pending or failed backups are only in this window. Apply recovered drafts explicitly; drafts for deleted nodes remain below for manual copying. Undo/Redo is not available yet.</p>
+        {drafts.length > 0 && <details className="draft-recovery"><summary>Unapplied node drafts ({drafts.length})</summary><p className="help">Backed-up node drafts return after restart, without changing saved maps. Pending or failed backups are only in this window. Apply recovered drafts explicitly; drafts for deleted nodes remain below for manual copying. Session Undo/Redo retains the last 50 applied actions, not typing or recovery resets, and clears on reload or storage conflict. Restored maps and nodes have new identities; old orphan draft copies remain until explicitly discarded.</p>
           {drafts.map((entry) => {
             const live = library.documents.find((item) => item.map.id === entry.mapId)?.map.nodes.some((item) => item.id === entry.nodeId);
             return <article key={JSON.stringify([entry.mapId, entry.nodeId])}><strong>{entry.draft.fields.text || 'Untitled draft'}</strong>

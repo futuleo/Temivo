@@ -9,7 +9,10 @@ export default defineConfig({
       include: ['src/**/*.ts'],
       exclude: ['src/**/*.test.ts'],
       reporter: ['text', 'json', 'json-summary', 'html'],
-      thresholds: { statements: 95, branches: 92, functions: 99, lines: 99 },
+      thresholds: {
+        statements: 95, branches: 92, functions: 99, lines: 99,
+        'src/map-history.ts': { statements: 100, branches: 97, functions: 100, lines: 100 },
+      },
     },
   },
 });

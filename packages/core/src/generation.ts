@@ -7,6 +7,7 @@ import {
   assertMapDocument,
   assertMapLibrary,
   descendantIds,
+  documentSnapshotKey,
   invalid,
   isRecord,
   nextRevision,
@@ -94,34 +95,6 @@ function copyRequest(request: GenerationRequest): GenerationRequest {
   };
 }
 
-function snapshotKey(library: MapLibrary, document: MapDocument): string {
-  // Exact canonical values also distinguish divergent immutable branches with equal counters.
-  return JSON.stringify([
-    document.map.id,
-    document.map.title,
-    document.map.nodes.map((node) => [node.id, node.parentId, node.text]),
-    document.revision,
-    document.generationSequence,
-    document.retiredNodeIds,
-    document.nodeMetadata.map((metadata) => [
-      metadata.nodeId, metadata.revision, metadata.description,
-      [metadata.context.instructions, metadata.context.detail, metadata.context.depth],
-      metadata.provenance.kind === 'user' ? ['user'] : [
-        'ai', metadata.provenance.anchorNodeId, metadata.provenance.baselineRevision,
-        metadata.provenance.userEdited,
-        [
-          metadata.provenance.baseline.parentId,
-          metadata.provenance.baseline.text,
-          metadata.provenance.baseline.description,
-        ],
-      ],
-    ]),
-    library.links.filter((link) => link.sourceMapId === document.map.id)
-      .map((link) => [link.sourceNodeId, link.targetMapId])
-      .sort(([a = ''], [b = '']) => a < b ? -1 : a > b ? 1 : 0),
-  ]);
-}
-
 function nodeDepths(document: MapDocument, anchorNodeId: string): ReadonlyMap<string, number> {
   const children = new Map<string, string[]>();
   for (const node of document.map.nodes) {
@@ -195,7 +168,7 @@ export function beginGeneration(
       topic: anchor.text,
       context: { ...metadata.context },
       existingNodes: snapshotNodes(document, anchorNodeId, token.requestedDepth),
-      expectedSnapshot: snapshotKey(nextLibrary, nextDocument),
+      expectedSnapshot: documentSnapshotKey(nextLibrary, nextDocument),
     },
   };
 }
@@ -216,7 +189,7 @@ function currentRequest(library: MapLibrary, request: GenerationRequest): MapDoc
     active.mode !== request.mode ||
     active.requestedDepth !== request.requestedDepth ||
     document.revision !== request.documentRevision ||
-    request.expectedSnapshot !== snapshotKey(library, document)
+    request.expectedSnapshot !== documentSnapshotKey(library, document)
   ) {
     throw new StaleGenerationError();
   }
@@ -549,7 +522,7 @@ export function applyGenerationPlan(library: MapLibrary, plan: GenerationPlan): 
       },
       changes,
       conflicts: checked.conflicts,
-      expectedSnapshot: snapshotKey(result, nextDocument),
+      expectedSnapshot: documentSnapshotKey(result, nextDocument),
     },
   };
 }
@@ -565,7 +538,7 @@ export function approveGenerationConflicts(
   const document = library.documents.find((current) => current.map.id === pending.token.mapId);
   if (!document || document.revision !== pending.token.documentRevision ||
       document.generationSequence !== pending.token.sequence || document.activeGeneration !== null ||
-      pending.expectedSnapshot !== snapshotKey(library, document)) {
+      pending.expectedSnapshot !== documentSnapshotKey(library, document)) {
     throw new StaleGenerationError();
   }
   requireNode(document, pending.token.anchorNodeId);
