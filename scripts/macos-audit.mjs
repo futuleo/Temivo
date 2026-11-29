@@ -9,7 +9,7 @@ import { assertArtifacts, assertHost, assertInside, buildInventory, compiledPath
 
 const forbidden = /(^|\/)(?:\.env(?:[./]|$)|node_modules|src|stories|tests?|coverage|node-drafts|ai-settings|provider-config|electron-builder|builder-effective|embedded\.provisionprofile)(?:[./-]|$)|\.(?:map|sqlite(?:-shm|-wal)?|db|pem|key|p12|pfx|mobileprovision|ts|tsx)$/i;
 const bundleRoots = /^(?:Contents|Contents\/(?:Info\.plist|PkgInfo|MacOS|MacOS\/Temivo|Frameworks(?:\/.*)?|Resources(?:\/.*)?))$/;
-const resourcePaths = /^(?:Contents\/Resources|Contents\/Resources\/(?:app\.asar|electron\.icns|LICENSE\.electron\.txt|LICENSES\.chromium\.html|LICENSE\.react\.txt|LICENSE\.react-dom\.txt|[a-zA-Z_@-]+\.lproj(?:\/locale\.pak)?))$/;
+const resourcePaths = /^(?:Contents\/Resources|Contents\/Resources\/(?:app\.asar|electron\.icns|LICENSE\.electron\.txt|LICENSES\.chromium\.html|LICENSE\.react\.txt|LICENSE\.react-dom\.txt|[a-zA-Z0-9_@-]+\.lproj(?:\/locale\.pak)?))$/;
 const digest = (data) => createHash('sha256').update(data).digest('hex');
 
 export function assertArchivePaths(paths, root = `${productName}.app`) {
@@ -254,6 +254,8 @@ export async function auditMacos(directory) {
   const paths = ['dmg', 'zip'].map((ext) => join(output, `Temivo-${manifest.appVersion}-${arch}-unsigned.${ext}`));
   assertArtifacts(paths, output, manifest.appVersion, arch);
   const appDirectory = arch === 'arm64' ? 'mac-arm64' : 'mac';
+  const allowedOutputs = new Set(['work', 'build-manifest.json', 'audit.json', appDirectory, ...paths.map((path) => basename(path))]);
+  if (readdirSync(output).some((path) => !allowedOutputs.has(path))) throw new Error('Unexpected packaging output, updater metadata or signing configuration.');
   const app = join(output, appDirectory, `${productName}.app`);
   assertInside(output, app);
   const asar = await import('@electron/asar');

@@ -63,6 +63,8 @@ unsupported architectures and Rosetta Node/host mismatches fail explicitly. Publ
 builder tools can be downloaded on the first build. No cloud credentials, local `.env`, certificate,
 provisioning profile, Xcode signing setup or Keychain access is needed. The Windows-only transitive
 `electron-winstaller` install script is explicitly disabled, not approved.
+The supplied Electron 45 bundle declares macOS **13.0** as its minimum in `Info.plist`; the audit
+reports that value without claiming runtime acceptance on that version.
 
 The pinned **electron-builder 26.18.0** programmatic API and **@electron/asar 4.3.4** are used,
 not the environment-loading builder CLI or the unreleased v27 schema. See the official

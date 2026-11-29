@@ -13,8 +13,9 @@ export const compiledPath = /^(out\/main\/index\.js|out\/preload\/index\.js|out\
 export const requiredCompiled = ['out/main/index.js', 'out/preload/index.js', 'out/renderer/index.html'];
 export const tools = ['/usr/bin/uname', '/usr/bin/lipo', '/usr/bin/file', '/usr/bin/plutil', '/usr/bin/hdiutil', '/usr/bin/ditto', '/usr/bin/unzip'];
 
-export function assertHost(platform = process.platform, arch = process.arch, machine = run('/usr/bin/uname', ['-m']).trim()) {
+export function assertHost(platform = process.platform, arch = process.arch, machine) {
   if (platform !== 'darwin') throw new Error('macOS packaging/audit requires a macOS host; no other OS artifact is produced.');
+  machine ??= run('/usr/bin/uname', ['-m']).trim();
   if (!['arm64', 'x64'].includes(arch) || machine !== (arch === 'arm64' ? 'arm64' : 'x86_64')) {
     throw new Error('Host/Node architecture mismatch: use native arm64 or x64 Node, not Rosetta or a cross target.');
   }
@@ -161,5 +162,8 @@ export async function packageMacos() {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.length !== 2) throw new Error('Usage: pnpm package:macos (current host only; no overrides).');
-  await packageMacos();
+  packageMacos().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

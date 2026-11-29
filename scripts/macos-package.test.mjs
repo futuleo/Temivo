@@ -11,7 +11,7 @@ import * as asar from '@electron/asar';
 import { Arch, MacPackager, Packager, Platform } from 'electron-builder';
 
 import { appId, macosBuilderConfig } from './macos-builder.config.mjs';
-import { assertArchivePaths, assertBundlePath, auditAsar, auditBundle, auditZipBeforeExtraction, bundleInventory, validateManifest, zipEntries } from './macos-audit.mjs';
+import { assertArchivePaths, assertBundlePath, auditAsar, auditBundle, auditElectronReference, auditZipBeforeExtraction, bundleInventory, validateManifest, zipEntries } from './macos-audit.mjs';
 import { assertArtifacts, assertHost, assertInside, buildInventory, dependencyMetadata, packageMetadata, packagingEnvironment, repository, run } from './macos-package.mjs';
 import { buildDistributables, compileDesktop } from './macos-package-worker.mjs';
 
@@ -212,7 +212,7 @@ test('archive path audit rejects traversal, duplicates, foreign roots and forbid
 });
 
 test('native bundle resource audit permits supplied licenses but no arbitrary resources', () => {
-  for (const path of ['Contents/MacOS/Temivo', 'Contents/Resources/app.asar', 'Contents/Resources/LICENSE.electron.txt', 'Contents/Resources/en.lproj/locale.pak']) assert.doesNotThrow(() => assertBundlePath(path));
+  for (const path of ['Contents/MacOS/Temivo', 'Contents/Resources/app.asar', 'Contents/Resources/LICENSE.electron.txt', 'Contents/Resources/en.lproj/locale.pak', 'Contents/Resources/es_419.lproj']) assert.doesNotThrow(() => assertBundlePath(path));
   for (const path of ['Contents/Resources/private.json', 'Contents/Resources/app.asar.unpacked', 'Contents/Resources/default_app.asar', 'Contents/Resources/ai-settings.json', 'Contents/Frameworks/private.pem', 'Contents/Resources/fixture.map', 'Contents/_CodeSignature/CodeResources', 'Other/Contents/Info.plist']) assert.throws(() => assertBundlePath(path));
 });
 
@@ -407,4 +407,31 @@ test('ZIP symlinks and file types are verified against the audited app before an
   assert.throws(() => auditZipBeforeExtraction(path, {}), /absent/);
   writeFileSync(path, zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o120777 }]));
   assert.throws(() => auditZipBeforeExtraction(path, { 'Contents/MacOS/Temivo': { bytes: 7, executable: true } }), /type/);
+});
+
+test('public Electron reference audit rejects foreign native files, changed binaries/licenses and missing cache', (t) => {
+  const root = temporary(t);
+  const paths = [
+    ['Contents/MacOS/Temivo', 'Electron.app/Contents/MacOS/Electron'],
+    ['Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework', 'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework'],
+    ['Contents/Resources/LICENSE.electron.txt', 'LICENSE'],
+    ['Contents/Resources/LICENSES.chromium.html', 'LICENSES.chromium.html'],
+  ];
+  const inventory = Object.fromEntries(paths.map(([path]) => [path, { sha256: hash('fixture') }]));
+  const manifest = { versions: { electron: '45.2.1' }, arch: 'arm64' };
+  const cache = join(root, 'work/home/Library/Caches/electron', 'a'.repeat(64));
+  mkdirSync(cache, { recursive: true });
+  const archive = join(cache, 'electron-v45.2.1-darwin-arm64.zip');
+  writeFileSync(archive, zipFixture(paths.map(([, name]) => ({ name, content: 'fixture' }))));
+  const commands = [];
+  const command = (tool, args, options) => {
+    commands.push([tool, args, options]);
+    return Buffer.from('fixture');
+  };
+  assert.equal(auditElectronReference(root, manifest, inventory, command).preserved.length, 4);
+  assert.equal(commands.every(([tool, args, options]) => tool === '/usr/bin/unzip' && args[0] === '-p' && options.encoding === null), true);
+  assert.throws(() => auditElectronReference(root, manifest, inventory, () => Buffer.from('changed')), /differs/);
+  assert.throws(() => auditElectronReference(root, manifest, { ...inventory, 'Contents/Frameworks/private.json': {} }, command), /absent/);
+  rmSync(archive);
+  assert.throws(() => auditElectronReference(root, manifest, inventory, command), /Expected one/);
 });
