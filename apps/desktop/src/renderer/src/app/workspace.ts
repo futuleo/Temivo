@@ -564,7 +564,7 @@ export class Workspace {
   linkWorld(mapId: string, nodeId: string, targetMapId: string): void { this.change('Attach world link', (library) => linkMaps(library, { sourceMapId: mapId, sourceNodeId: nodeId, targetMapId })); }
   detachWorld(mapId: string, nodeId: string): void { this.change('Detach world link', (library) => unlinkMap(library, mapId, nodeId)); }
 
-  private remapHistoryState(identities: IdentityRemapping): Partial<WorkspaceState> {
+  private remapHistoryState(identities: IdentityRemapping, library: MapLibrary): Partial<WorkspaceState> {
     const drafts = new Map(this.state.drafts);
     const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
     for (const [key, entry] of this.state.drafts) {
@@ -587,6 +587,13 @@ export class Workspace {
       const next = remapHistoryNode(identities, mapId, nodeId);
       return [next.mapId, next.nodeId] as const;
     }));
+    for (const [mapId, nodeId] of selectedNodes) {
+      const document = library.documents.find((item) => item.map.id === mapId);
+      const key = draftKey(mapId, nodeId);
+      if (document?.map.nodes.some((node) => node.id === nodeId) && !drafts.has(key)) {
+        drafts.set(key, { mapId, nodeId, draft: createNodeDraft(document, nodeId) });
+      }
+    }
     const expandedNodes = new Map([...this.state.expandedNodes].map(([mapId, ids]) => [
       identities.maps.get(mapId) ?? mapId, ids.map((id) => remapHistoryNode(identities, mapId, id).nodeId),
     ] as const));
@@ -611,7 +618,7 @@ export class Workspace {
       const result = applyMapHistory(this.history, library, direction, () => this.ports.newId());
       this.history = result.history;
       this.setLibrary(result.library, {
-        ...this.remapHistoryState(result.identities), proposals: new Map(),
+        ...this.remapHistoryState(result.identities, result.library), proposals: new Map(),
         generation: null, generationStatus: null, historyNotice: null,
       });
       void this.save();

@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
 import { WorkspaceView } from '../src/renderer/src/app/WorkspaceView';
+import { createNodeDraft } from '../src/renderer/src/entities/map';
 import { settingsFixture, workspaceFixture } from './fixtures';
 
 type Fixture = Awaited<ReturnType<typeof workspaceFixture>>;
@@ -12,6 +13,74 @@ const meta = {
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+function discardedOrphanRestoration(kind: 'node' | 'map'): Story {
+  return {
+    loaders: [async () => {
+      const fixture = await workspaceFixture();
+      const { workspace } = fixture;
+      workspace.changeDraft('one', 'root', {
+        ...workspace.getDraft('one', 'root')!.fields, text: 'Explicitly discarded orphan intent',
+      });
+      if (kind === 'map') workspace.deleteMap('one');
+      else workspace.deleteNode('one', 'root');
+      await workspace.save();
+      await workspace.flushDraftRecovery();
+      return { fixture };
+    }],
+    play: async ({ canvasElement, loaded }) => {
+      const { workspace, memory } = loaded['fixture'] as Fixture;
+      const canvas = within(canvasElement);
+      await userEvent.click(canvas.getByText('Unapplied node drafts (1)'));
+      await userEvent.click(canvas.getByRole('button', { name: 'Discard draft…' }));
+      await userEvent.click(within(canvas.getByRole('dialog')).getByRole('button', { name: 'Discard draft' }));
+      await workspace.flushDraftRecovery();
+      expect(memory.recovery().entries).toEqual([]);
+      expect(workspace.getDraft('one', 'root')).toBeUndefined();
+      const label = kind === 'map' ? 'Delete map' : 'Delete subtree';
+      let previousNodeId = 'root';
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        await userEvent.click(canvas.getByRole('button', { name: `Undo: ${label}` }));
+        await waitFor(() => expect(workspace.getSnapshot().saving).toBe(false));
+        const document = workspace.currentDocument()!;
+        const nodeId = workspace.getSnapshot().selectedNodes.get(document.map.id)!;
+        expect(nodeId).not.toBe(previousNodeId);
+        previousNodeId = nodeId;
+        const details = canvas.queryByRole('button', { name: /^Node details/ });
+        if (details) await userEvent.click(details);
+        const editor = within(canvas.getByRole('complementary', { name: 'Selected node inspector' }));
+        expect(editor.getByLabelText('Node text')).toHaveValue('First world');
+        expect(editor.getByLabelText('Node text')).toBeEnabled();
+        expect(editor.getByLabelText('Description')).toHaveValue('Original description');
+        expect(editor.getByLabelText('AI instructions')).toHaveValue('Original instructions');
+        expect(editor.getByLabelText('Branch depth')).toHaveValue(2);
+        expect(editor.getByLabelText('Detail')).toHaveValue('detailed');
+        expect(editor.getByRole('button', { name: 'Generate / refresh' })).toBeEnabled();
+        expect(editor.getByRole('button', { name: '+ Create a world from this node' })).toBeEnabled();
+        expect(workspace.getDraft(document.map.id, nodeId)).toEqual(createNodeDraft(document, nodeId));
+        await workspace.flushDraftRecovery();
+        expect(memory.recovery().entries).toEqual([]);
+        expect(canvas.queryByText('Explicitly discarded orphan intent')).not.toBeInTheDocument();
+        if (cycle === 0) {
+          await userEvent.click(canvas.getByRole('button', { name: `Redo: ${label}` }));
+          await waitFor(() => expect(workspace.getSnapshot().saving).toBe(false));
+        } else {
+          await userEvent.clear(editor.getByLabelText('Node text'));
+          await userEvent.type(editor.getByLabelText('Node text'), 'Fresh explicit edit');
+          await userEvent.click(editor.getByRole('button', { name: 'Apply changes' }));
+          await waitFor(() => expect(workspace.getSnapshot().saving).toBe(false));
+          expect(memory.library().library.documents.find((item) => item.map.id === document.map.id)
+            ?.map.nodes.find((node) => node.id === nodeId)?.text).toBe('Fresh explicit edit');
+          await workspace.flushDraftRecovery();
+          expect(memory.recovery().entries).toEqual([]);
+        }
+      }
+    },
+  };
+}
+
+export const DiscardedOrphanNodeUndoOpensCleanDetails: Story = discardedOrphanRestoration('node');
+export const DiscardedOrphanMapUndoOpensCleanDetails: Story = discardedOrphanRestoration('map');
 
 export const AppliedFieldsUndoRedoPreservesNewerTyping: Story = {
   play: async ({ canvasElement, loaded }) => {

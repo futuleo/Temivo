@@ -119,11 +119,11 @@ by the console reporter but remain in `coverage-summary.json`.
 | Core with safe history | 97.58% (849/870) | 93.98% (531/565) | 100% (217/217) | 99.72% (728/730) |
 | Desktop baseline | 84.84% (1881/2217) | 81.07% (1414/1744) | 71.72% (449/626) | 89.35% (1620/1813) |
 | Desktop after component/recovery stage | 95.51% (2196/2299) | 91.02% (1603/1761) | 97.05% (626/645) | 97.49% (1792/1838) |
-| Desktop with safe history | 95.79% (2300/2401) | 91.74% (1723/1878) | 97.30% (651/669) | 97.65% (1872/1917) |
+| Desktop with safe history | 95.80% (2307/2408) | 91.81% (1728/1882) | 97.31% (653/671) | 97.65% (1877/1922) |
 
 Counts are covered/total. Combined Node/browser V8 remapping changes desktop instrumentation
 totals, so raw count deltas are not a like-for-like measure. The passing suite contains 118 core
-and 668 desktop tests, including 28 Storybook plays and 27 trusted browser tests; tooling tests
+and 672 desktop tests, including 30 Storybook plays and 27 trusted browser tests; tooling tests
 run separately in `pnpm test`.
 
 Global floors are core **95/92/99/99** and desktop **95/90/96/97**
@@ -135,12 +135,12 @@ defensive branches rather than blanket-ignoring critical source or asserting art
 Core history measures **100/97.41/100/100** with a **100/97/100/100** per-file floor.
 The app shortcut adapter measures and requires **100/100/100/100**. Workspace history runs through
 the existing guarded controller, whose unchanged floor is **92/86/99/95** and measured coverage
-is **94.49/89.88/100/96.71**. SQLite-backed workspace history integration tests use isolated
+is **94.56/90/100/96.75**. SQLite-backed workspace history integration tests use isolated
 in-memory library and recovery stores; their mixed Node/React types are checked in the existing
 test-only Storybook configuration, without adding Node types to the renderer configuration.
 
 There remain **21 statements, 34 branch outcomes, 0 functions and 2 lines** uncovered in core,
-and **101 statements, 155 branch outcomes, 18 functions and 45 lines** in desktop. Core gaps
+and **101 statements, 154 branch outcomes, 18 functions and 45 lines** in desktop. Core gaps
 include defensive generation/library validation paths; desktop gaps include workspace guards,
 UI fallback branches, some main-process error/lifecycle paths and the deliberately unlaunched
 `renderer/src/main.tsx` entry. Exact locations are retained in the JSON/HTML reports, including
@@ -373,6 +373,8 @@ remapped copy of retained draft intent **and its old copyable orphan entry** unt
 discard; recovery removal still requires its versioned durable acknowledgment. Only an exact
 library-save acknowledgment can retire corresponding applied recovery intent, never a newer
 draft typed while the submitted inverse is saving.
+Restored selected nodes without a draft open clean fields from the current materialized
+document; explicitly discarded intent and recovery checkpoints are not resurrected.
 
 A failed ordinary write keeps the inverse and corresponding history locally for explicit retry
 at the same storage revision. A CAS conflict **clears session history but retains local content

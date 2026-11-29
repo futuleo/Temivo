@@ -63,6 +63,54 @@ async function setup(overrides: Partial<WorkspacePorts> = {}, initial = fixture(
 }
 
 describe('session Undo/Redo over isolated real SQLite library and draft stores', () => {
+  it.each(['node', 'map'] as const)('opens clean selected fields after acknowledged orphan discard and repeated %s restoration', async (kind) => {
+    const { workspace, recovery, repository } = await setup();
+    const original = workspace.getDraft('one', 'root')!;
+    const discarded = 'Explicitly discarded orphan intent';
+    workspace.changeDraft('one', 'root', { ...original.fields, text: discarded });
+    if (kind === 'map') workspace.deleteMap('one');
+    else workspace.deleteNode('one', 'root');
+    await workspace.save();
+    await workspace.flushDraftRecovery();
+    expect((await recovery.load()).entries[0]?.draft.fields.text).toBe(discarded);
+    workspace.discardDraft('one', 'root');
+    await workspace.flushDraftRecovery();
+    expect(workspace.getDraft('one', 'root')).toBeUndefined();
+    expect((await recovery.load()).entries).toEqual([]);
+    let previous = { mapId: 'one', nodeId: 'root' };
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      expect(workspace.undo()).toBe(true);
+      const document = workspace.currentDocument()!;
+      const nodeId = workspace.getSnapshot().selectedNodes.get(document.map.id)!;
+      expect(document.map.nodes.some((node) => node.id === nodeId)).toBe(true);
+      expect(nodeId).not.toBe(previous.nodeId);
+      if (kind === 'map') expect(document.map.id).not.toBe(previous.mapId);
+      expect(workspace.getDraft(document.map.id, nodeId)).toEqual(createNodeDraft(document, nodeId));
+      expect(workspace.getDraft(document.map.id, nodeId)?.fields).toEqual(original.fields);
+      expect(workspace.getDraft('one', 'root')).toBeUndefined();
+      await workspace.save();
+      await workspace.flushDraftRecovery();
+      expect((await recovery.load()).entries).toEqual([]);
+      expect(workspace.getSnapshot().recovery.retained).toEqual([]);
+      expect([...workspace.getSnapshot().drafts.values()].some((entry) => entry.draft.fields.text === discarded)).toBe(false);
+      previous = { mapId: document.map.id, nodeId };
+      if (cycle === 0) {
+        expect(workspace.redo()).toBe(true);
+        await workspace.save();
+        workspace.discardDraft(previous.mapId, previous.nodeId);
+        await workspace.flushDraftRecovery();
+        expect(workspace.getDraft(previous.mapId, previous.nodeId)).toBeUndefined();
+      }
+    }
+    workspace.changeDraft(previous.mapId, previous.nodeId, { ...original.fields, text: 'Fresh explicit edit' });
+    expect(workspace.applyDraft(previous.mapId, previous.nodeId)).toBe(true);
+    await workspace.save();
+    await workspace.flushDraftRecovery();
+    expect((await recovery.load()).entries).toEqual([]);
+    expect((await repository.loadLibrary()).library.documents.find((document) => document.map.id === previous.mapId)
+      ?.map.nodes.find((node) => node.id === previous.nodeId)?.text).toBe('Fresh explicit edit');
+  });
+
   it('saves fresh inverses with the exact CAS revision and never drops tombstones across repeated restoration', async () => {
     const { workspace, repository, ports } = await setup();
     workspace.toggleWorld('one');
