@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -13,6 +13,7 @@ import { Arch, MacPackager, Packager, Platform } from 'electron-builder';
 import { appId, macosBuilderConfig } from './macos-builder.config.mjs';
 import { assertArchivePaths, assertBundlePath, auditAsar, auditBundle, auditElectronReference, auditZipBeforeExtraction, bundleInventory, validateManifest, zipEntries } from './macos-audit.mjs';
 import { assertArtifacts, assertHost, assertInside, buildInventory, dependencyMetadata, packageMetadata, packagingEnvironment, repository, run } from './macos-package.mjs';
+import * as packaging from './macos-package.mjs';
 import { buildDistributables, compileDesktop } from './macos-package-worker.mjs';
 
 const hash = (text) => createHash('sha256').update(text).digest('hex');
@@ -41,10 +42,66 @@ function compiledFixture(t) {
 }
 
 test('accepts native arm64 and Intel, rejects other OS, unsupported arch and Rosetta', () => {
-  assert.equal(assertHost('darwin', 'arm64', 'arm64'), 'arm64');
-  assert.equal(assertHost('darwin', 'x64', 'x86_64'), 'x64');
+  assert.equal(assertHost('darwin', 'arm64', 'arm64', { arm64: '1', translated: '0' }), 'arm64');
+  assert.equal(assertHost('darwin', 'x64', 'x86_64', { arm64: '0', translated: '0' }), 'x64');
+  assert.equal(assertHost('darwin', 'x64', 'x86_64', { arm64: '0', translated: '' }), 'x64');
   for (const host of [['linux', 'x64', 'x86_64'], ['win32', 'x64', 'x86_64'], ['darwin', 'ia32', 'i386'], ['darwin', 'x64', 'arm64'], ['darwin', 'arm64', 'x86_64']]) {
-    assert.throws(() => assertHost(...host), /host|architecture/);
+    assert.throws(() => assertHost(...host, { arm64: '1', translated: '0' }), /host|architecture/);
+  }
+});
+
+test('translated x64 Node is rejected even when uname also reports x86_64', () => {
+  assert.throws(() => assertHost('darwin', 'x64', 'x86_64', { arm64: '1', translated: '1' }), /architecture|translated/);
+  assert.throws(() => assertHost('darwin', 'x64', 'x86_64', { arm64: '1', translated: '0' }), /architecture|translated/);
+  for (const signals of [{ arm64: '', translated: '0' }, { arm64: '1', translated: '' }, { arm64: '0', translated: 'unknown' }]) {
+    assert.throws(() => assertHost('darwin', 'arm64', 'arm64', signals), /architecture/);
+  }
+  assert.throws(() => packaging.hostSignals(() => { throw new Error('Missing sysctl signal'); }), /Missing sysctl/);
+});
+
+test('compilation rejects injected live source or HEAD changes, not only different output hashes', async (t) => {
+  for (const change of ['source', 'head']) {
+    const { root: stage } = compiledFixture(t);
+    const source = temporary(t);
+    write(source, 'apps/desktop/src/main/index.ts', 'committed fixture');
+    const head = 'a'.repeat(40);
+    const state = { head, status: '' };
+    const command = (_tool, args) => args[0] === 'rev-parse' ? state.head : state.status;
+    const verify = () => packaging.assertSourceRevision(head, source, command);
+    await assert.rejects(compileDesktop(async () => {
+      if (change === 'head') state.head = 'b'.repeat(40);
+      else {
+        write(source, 'apps/desktop/src/main/index.ts', 'edited while compiling');
+        state.status = ' M apps/desktop/src/main/index.ts';
+      }
+    }, stage, source, verify), /source|HEAD|checkout/);
+  }
+});
+
+test('packaging rejects late source edits or commits during the packager and ZIP stages', async (t) => {
+  for (const phase of ['packager', 'zip']) {
+    for (const change of ['source', 'head']) {
+      const root = temporary(t);
+      const paths = ['dmg', 'zip'].map((ext) => join(root, `Temivo-0.0.0-arm64-unsigned.${ext}`));
+      for (const path of paths) writeFileSync(path, Buffer.alloc(2048));
+      const head = 'a'.repeat(40);
+      const state = { head, status: '' };
+      const source = temporary(t);
+      const mutate = () => {
+        if (change === 'head') state.head = 'b'.repeat(40);
+        else {
+          write(source, 'apps/desktop/src/main/index.ts', 'edited during packaging');
+          state.status = ' M apps/desktop/src/main/index.ts';
+        }
+      };
+      await assert.rejects(buildDistributables({
+        targets: Platform.MAC.createTarget(['dmg'], Arch.arm64), output: root, stage: root,
+        metadata, versions: { electron: '45.2.1' }, arch: 'arm64',
+        verifySource: () => packaging.assertSourceRevision(head, source, (_tool, args) => args[0] === 'rev-parse' ? state.head : state.status),
+        build: async () => { if (phase === 'packager') mutate(); return [paths[0]]; },
+        zip: () => { if (phase === 'zip') mutate(); },
+      }), /source|HEAD|checkout/);
+    }
   }
 });
 
@@ -181,7 +238,7 @@ test('mock packager gets only the explicit API options and failure propagates', 
   const paths = ['dmg', 'zip'].map((ext) => join(root, `Temivo-0.0.0-arm64-unsigned.${ext}`));
   for (const path of paths) writeFileSync(path, Buffer.alloc(2048));
   const targets = Platform.MAC.createTarget(['dmg'], Arch.arm64);
-  const input = { targets, output: root, stage: root, metadata, versions: { electron: '45.2.1' }, arch: 'arm64', zip: (tool, args) => {
+  const input = { targets, output: root, stage: root, metadata, versions: { electron: '45.2.1' }, arch: 'arm64', verifySource: () => {}, zip: (tool, args) => {
     assert.equal(tool, '/usr/bin/ditto');
     assert.deepEqual(args, ['-c', '-k', '--keepParent', '--norsrc', '--noextattr', '--noacl', join(root, 'mac-arm64/Temivo.app'), paths[1]]);
   } };
@@ -275,6 +332,7 @@ test('bundle audit checks identity, permissions and architecture without invokin
   write(app, 'Contents/MacOS/Temivo');
   chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o755);
   write(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework');
+  chmodSync(join(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework'), 0o755);
   for (const license of ['LICENSE.electron.txt', 'LICENSES.chromium.html', 'LICENSE.react.txt', 'LICENSE.react-dom.txt']) write(app, `Contents/Resources/${license}`);
   write(app, 'Contents/Info.plist');
   await asar.createPackage(root, join(app, 'Contents/Resources/app.asar'));
@@ -289,8 +347,26 @@ test('bundle audit checks identity, permissions and architecture without invokin
   assert.equal(commands.every(([tool]) => ['/usr/bin/plutil', '/usr/bin/lipo', '/usr/bin/file'].includes(tool)), true);
   assert.throws(() => auditBundle(app, manifest, asar, () => JSON.stringify({ ...plist, CFBundleIdentifier: 'wrong' })), /identity/);
   assert.throws(() => auditBundle(app, manifest, asar, (tool) => tool.endsWith('plutil') ? JSON.stringify(plist) : 'x86_64'), /architecture/);
+  chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o655);
+  assert.throws(() => auditBundle(app, manifest, asar, command), /executable/);
+  chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o755);
+  chmodSync(join(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework'), 0o655);
+  assert.throws(() => auditBundle(app, manifest, asar, command), /executable/);
   chmodSync(join(app, 'Contents/MacOS/Temivo'), 0o644);
   assert.throws(() => auditBundle(app, manifest, asar, command), /executable/);
+});
+
+test('filesystem and ZIP inventories reject 0755 to 0655 instead of collapsing executable bits', (t) => {
+  const app = temporary(t);
+  const path = join(app, 'Contents/MacOS/Temivo');
+  write(app, 'Contents/MacOS/Temivo');
+  chmodSync(path, 0o755);
+  const expected = bundleInventory(app);
+  chmodSync(path, 0o655);
+  assert.notDeepEqual(bundleInventory(app), expected);
+  const archive = join(temporary(t), 'fixture.zip');
+  writeFileSync(archive, zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o100655 }]));
+  assert.throws(() => auditZipBeforeExtraction(archive, expected), /permission/);
 });
 
 test('bundle inventory rejects external symlinks and reflects executable permission changes', (t) => {
@@ -331,16 +407,16 @@ test('real production compilation uses renderer cwd and a new stage, never stale
   const require = createRequire(join(repository, 'apps/desktop/package.json'));
   const { build } = await import(pathToFileURL(require.resolve('electron-vite')).href);
   const previous = process.cwd();
-  const inventory = await compileDesktop(build, stage);
+  const inventory = await compileDesktop(build, stage, repository, () => {});
   assert.equal(process.cwd(), previous);
   assert.equal(Object.keys(inventory).length, 5);
   assert.ok(inventory['out/main/index.js']);
   assert.ok(inventory['out/preload/index.js']);
   assert.ok(inventory['out/renderer/index.html']);
   const missing = temporary(t);
-  await assert.rejects(compileDesktop(async () => {}, missing));
+  await assert.rejects(compileDesktop(async () => {}, missing, repository, () => {}));
   assert.equal(process.cwd(), previous);
-  await assert.rejects(compileDesktop(async () => { throw new Error('Injected build failure'); }, missing), /Injected build failure/);
+  await assert.rejects(compileDesktop(async () => { throw new Error('Injected build failure'); }, missing, repository, () => {}), /Injected build failure/);
   assert.equal(process.cwd(), previous);
 });
 
@@ -381,7 +457,7 @@ function zipFixture(entries) {
 
 test('ZIP parser bounds central/local entries and rejects traversal, encryption and malformed offsets', () => {
   const data = zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o100755 }]);
-  assert.deepEqual(zipEntries(data), [{ name: 'Temivo.app/Contents/MacOS/Temivo', bytes: 7, type: 0x8000, executable: true }]);
+  assert.deepEqual(zipEntries(data), [{ name: 'Temivo.app/Contents/MacOS/Temivo', bytes: 7, type: 0x8000, mode: 0o755 }]);
   for (const name of ['Temivo.app/../../outside', 'Temivo.app/Contents/.env', '/Temivo.app/Contents/Info.plist']) assert.throws(() => zipEntries(zipFixture([{ name }])));
   assert.throws(() => zipEntries(Buffer.from('fixture')));
   const malformed = Buffer.from(data);
@@ -406,7 +482,62 @@ test('ZIP symlinks and file types are verified against the audited app before an
   assert.throws(() => auditZipBeforeExtraction(path, inventory, () => 'Versions/Current'), /symlink/);
   assert.throws(() => auditZipBeforeExtraction(path, {}), /absent/);
   writeFileSync(path, zipFixture([{ name: 'Temivo.app/Contents/MacOS/Temivo', content: 'fixture', mode: 0o120777 }]));
-  assert.throws(() => auditZipBeforeExtraction(path, { 'Contents/MacOS/Temivo': { bytes: 7, executable: true } }), /type/);
+  assert.throws(() => auditZipBeforeExtraction(path, { 'Contents/MacOS/Temivo': { bytes: 7, mode: 0o755 } }), /type/);
+});
+
+test('source revision guards reject edits, commits and races while reading the starting revision', () => {
+  const head = 'a'.repeat(40);
+  assert.throws(() => packaging.assertSourceRevision(head, '/fixture', (_tool, args) => args[0] === 'status' ? ' M source.ts' : head), /source checkout/);
+  assert.throws(() => packaging.assertSourceRevision(head, '/fixture', (_tool, args) => args[0] === 'status' ? '' : 'b'.repeat(40)), /HEAD changed/);
+  let reads = 0;
+  assert.throws(() => packaging.sourceRevision('/fixture', (_tool, args) => args[0] === 'status' ? '' : (++reads === 1 ? head : 'b'.repeat(40))), /stable clean/);
+});
+
+test('committed source snapshots exclude local files/tests and remain independent of live edits', async (t) => {
+  const work = temporary(t);
+  const head = run('git', ['rev-parse', 'HEAD'], { cwd: repository }).trim();
+  // The real Git objects are used; only checkout state is injected for this isolated tooling test.
+  const command = (tool, args, options) => tool === 'git' && args[0] === 'status' ? '' : run(tool, args, options);
+  const { source, snapshot } = packaging.createSourceSnapshot(head, work, repository, command);
+  assert.equal(snapshot.head, head);
+  assert.equal(Object.keys(snapshot.files).every(packaging.isSourceInput), true);
+  for (const path of ['.env', 'apps/desktop/src/main/index.test.ts', 'scripts/macos-package.test.mjs', 'node_modules/react/index.js']) {
+    assert.equal(Object.hasOwn(snapshot.files, path), false);
+  }
+  const core = join(source, 'packages/core/src/index.ts');
+  const committed = run('git', ['show', `${head}:packages/core/src/index.ts`], { cwd: repository });
+  assert.equal(readFileSync(core, 'utf8'), committed);
+  assert.equal(lstatSync(core).mode & 0o777, 0o444);
+  const liveFixture = temporary(t);
+  write(liveFixture, 'packages/core/src/index.ts', 'edited after capture');
+  assert.equal(readFileSync(core, 'utf8'), committed);
+  const require = createRequire(join(repository, 'apps/desktop/package.json'));
+  const { build } = await import(pathToFileURL(require.resolve('electron-vite')).href);
+  const stage = temporary(t);
+  await compileDesktop(async (options) => {
+    assert.equal(options.resolve.alias['@temivo/core'], join(source, 'packages/core/src/index.ts'));
+    assert.equal(options.configFile, join(source, 'apps/desktop/electron.vite.config.ts'));
+    await build(options);
+  }, stage, source, () => packaging.assertSourceSnapshot(source, snapshot));
+  assert.equal(Object.keys(buildInventory(stage)).length, 5);
+  chmodSync(core, 0o644);
+  writeFileSync(core, 'tampered frozen fixture');
+  assert.throws(() => packaging.assertSourceSnapshot(source, snapshot), /snapshot changed/);
+});
+
+test('source or HEAD changes while capturing the committed snapshot prevent successful handoff', (t) => {
+  const head = run('git', ['rev-parse', 'HEAD'], { cwd: repository }).trim();
+  for (const changed of ['source', 'head']) {
+    let captured = false;
+    const command = (tool, args, options) => {
+      if (tool === 'git' && args[0] === 'rev-parse') return captured && changed === 'head' ? 'b'.repeat(40) : head;
+      if (tool === 'git' && args[0] === 'status') return captured && changed === 'source' ? ' M fixture.ts' : '';
+      const result = run(tool, args, options);
+      if (tool === 'git' && args[0] === 'archive') captured = true;
+      return result;
+    };
+    assert.throws(() => packaging.createSourceSnapshot(head, temporary(t), repository, command), /source|HEAD|checkout/);
+  }
 });
 
 test('public Electron reference audit rejects foreign native files, changed binaries/licenses and missing cache', (t) => {

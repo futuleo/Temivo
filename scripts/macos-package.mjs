@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { asarVersion, builderVersion, productName } from './macos-builder.config.mjs';
 
@@ -11,12 +11,23 @@ export const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const outputRoot = join(repository, 'apps/desktop/dist/macos');
 export const compiledPath = /^(out\/main\/index\.js|out\/preload\/index\.js|out\/renderer\/index\.html|out\/renderer\/assets\/[A-Za-z0-9_-]+\.(js|css))$/;
 export const requiredCompiled = ['out/main/index.js', 'out/preload/index.js', 'out/renderer/index.html'];
-export const tools = ['/usr/bin/uname', '/usr/bin/lipo', '/usr/bin/file', '/usr/bin/plutil', '/usr/bin/hdiutil', '/usr/bin/ditto', '/usr/bin/unzip'];
+export const tools = ['/usr/bin/uname', '/usr/sbin/sysctl', '/usr/bin/tar', '/usr/bin/lipo', '/usr/bin/file', '/usr/bin/plutil', '/usr/bin/hdiutil', '/usr/bin/ditto', '/usr/bin/unzip'];
 
-export function assertHost(platform = process.platform, arch = process.arch, machine) {
+export function hostSignals(command = run) {
+  return {
+    arm64: command('/usr/sbin/sysctl', ['-n', 'hw.optional.arm64']).trim(),
+    translated: command('/usr/sbin/sysctl', ['-n', '-i', 'sysctl.proc_translated']).trim(),
+  };
+}
+
+export function assertHost(platform = process.platform, arch = process.arch, machine, signals) {
   if (platform !== 'darwin') throw new Error('macOS packaging/audit requires a macOS host; no other OS artifact is produced.');
   machine ??= run('/usr/bin/uname', ['-m']).trim();
-  if (!['arm64', 'x64'].includes(arch) || machine !== (arch === 'arm64' ? 'arm64' : 'x86_64')) {
+  signals ??= hostSignals();
+  // The translation key may be absent on Intel, but only an explicit Intel hardware signal permits it.
+  const nativeHardware = arch === 'arm64' ? signals.arm64 === '1' && signals.translated === '0' :
+    arch === 'x64' && signals.arm64 === '0' && ['0', ''].includes(signals.translated);
+  if (!nativeHardware || machine !== (arch === 'arm64' ? 'arm64' : 'x86_64')) {
     throw new Error('Host/Node architecture mismatch: use native arm64 or x64 Node, not Rosetta or a cross target.');
   }
   return arch;
@@ -52,6 +63,72 @@ export function run(command, args, options = {}) {
 
 export function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+export function sourceRevision(root = repository, command = run) {
+  const head = command('git', ['rev-parse', 'HEAD'], { cwd: root }).trim();
+  const dirty = command('git', ['status', '--porcelain'], { cwd: root }).trim();
+  if (!/^[a-f0-9]{40}$/.test(head) || dirty || command('git', ['rev-parse', 'HEAD'], { cwd: root }).trim() !== head) {
+    throw new Error('Package a stable clean committed source checkout; artifacts must identify their exact source SHA.');
+  }
+  return head;
+}
+
+export function assertSourceRevision(head, root = repository, command = run) {
+  if (sourceRevision(root, command) !== head) throw new Error('Source HEAD changed during packaging; no successful build evidence is emitted.');
+}
+
+const fixedSourcePaths = [
+  'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
+  'apps/desktop/package.json', 'apps/desktop/electron.vite.config.ts',
+  'apps/desktop/tsconfig.json', 'apps/desktop/tsconfig.node.json', 'apps/desktop/tsconfig.web.json', 'apps/desktop/tsconfig.storybook.json',
+  'packages/core/package.json', 'packages/core/tsconfig.json',
+  'scripts/macos-package.mjs', 'scripts/macos-package-worker.mjs', 'scripts/macos-builder.config.mjs', 'scripts/macos-audit.mjs',
+];
+
+export function isSourceInput(path) {
+  return fixedSourcePaths.includes(path) ||
+    (/^(apps\/desktop\/src|packages\/core\/src)\/[A-Za-z0-9_./-]+\.(ts|tsx|css|html)$/.test(path) &&
+      !path.includes('.test.') && !path.split('/').some((part) => ['..', '.', '__tests__', 'fixtures'].includes(part)));
+}
+
+export function assertSourceSnapshot(source, snapshot) {
+  if (!/^[a-f0-9]{40}$/.test(snapshot.head) || !snapshot.files || Object.keys(snapshot.files).length > 1000 ||
+      !fixedSourcePaths.every((path) => Object.hasOwn(snapshot.files, path))) throw new Error('Incomplete committed source snapshot.');
+  for (const [path, hash] of Object.entries(snapshot.files)) {
+    if (!isSourceInput(path) || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid committed source input.');
+    const file = join(source, path);
+    assertInside(source, file);
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 32 * 1024 ** 2 || sha256(file) !== hash) {
+      throw new Error('Committed source snapshot changed during packaging.');
+    }
+  }
+}
+
+export function createSourceSnapshot(head, work, root = repository, command = run) {
+  assertSourceRevision(head, root, command);
+  const tree = command('git', ['ls-tree', '-r', '-z', head, '--', ...fixedSourcePaths, 'apps/desktop/src', 'packages/core/src'], { cwd: root });
+  const paths = tree.split('\0').filter(Boolean).flatMap((entry) => {
+    const match = /^([0-9]{6}) blob [a-f0-9]{40}\t(.+)$/.exec(entry);
+    if (!match || !isSourceInput(match[2])) return [];
+    if (!['100644', '100755'].includes(match[1])) throw new Error('Committed source inputs must be regular files.');
+    return [match[2]];
+  });
+  if (!fixedSourcePaths.every((path) => paths.includes(path)) || paths.length > 1000) throw new Error('Required committed build inputs are missing.');
+  const source = join(work, 'source');
+  const archive = join(work, 'source.tar');
+  mkdirSync(source);
+  command('git', ['archive', '--format=tar', `--output=${archive}`, head, '--', ...paths], { cwd: root });
+  command('/usr/bin/tar', ['-xf', archive, '-C', source]);
+  const snapshot = { head, files: Object.fromEntries(paths.map((path) => [path, sha256(join(source, path))])) };
+  assertSourceSnapshot(source, snapshot);
+  for (const path of paths) chmodSync(join(source, path), 0o444);
+  symlinkSync(join(root, 'node_modules'), join(source, 'node_modules'), 'dir');
+  symlinkSync(join(root, 'apps/desktop/node_modules'), join(source, 'apps/desktop/node_modules'), 'dir');
+  assertSourceRevision(head, root, command);
+  writeFileSync(join(work, 'source-manifest.json'), `${JSON.stringify(snapshot, null, 2)}\n`, { flag: 'wx' });
+  return { source, snapshot };
 }
 
 export function assertInside(root, path) {
@@ -129,32 +206,35 @@ export async function packageMacos() {
   const arch = assertHost();
   const versions = dependencyMetadata();
   for (const tool of tools) if (!lstatSync(tool).isFile()) throw new Error(`Required macOS tool is missing: ${tool}`);
-  const head = run('git', ['rev-parse', 'HEAD'], { cwd: repository }).trim();
-  if (!/^[a-f0-9]{40}$/.test(head) || run('git', ['status', '--porcelain'], { cwd: repository }).trim()) {
-    throw new Error('Package a clean committed checkout; artifacts must identify their exact source SHA.');
-  }
-  const metadata = packageMetadata(JSON.parse(readFileSync(join(repository, 'apps/desktop/package.json'), 'utf8')));
+  const head = sourceRevision();
+  const metadata = packageMetadata(JSON.parse(run('git', ['show', `${head}:apps/desktop/package.json`], { cwd: repository })));
   mkdirSync(outputRoot, { recursive: true });
   assertInside(repository, outputRoot);
   const output = mkdtempSync(join(outputRoot, `${metadata.version}-${arch}-${head.slice(0, 12)}-`));
   const work = join(output, 'work');
   const stage = join(work, 'app');
   for (const dir of [stage, join(stage, 'resources'), join(work, 'home'), join(work, 'tmp')]) mkdirSync(dir, { recursive: true });
+  const { source, snapshot } = createSourceSnapshot(head, work);
   writeFileSync(join(stage, 'package.json'), `${JSON.stringify(metadata, null, 2)}\n`, { flag: 'wx' });
   const desktopRequire = createRequire(join(repository, 'apps/desktop/package.json'));
   for (const name of ['react', 'react-dom']) {
     copyFileSync(join(dirname(desktopRequire.resolve(`${name}/package.json`)), 'LICENSE'), join(stage, 'resources', `LICENSE.${name}.txt`));
   }
   const env = packagingEnvironment(work);
+  assertSourceRevision(head);
   // This is the only packager/build process. It receives no inherited credentials or config paths.
-  run(process.execPath, [join(repository, 'scripts/macos-package-worker.mjs'), output], { cwd: stage, env, stdio: 'inherit' });
+  run(process.execPath, [join(source, 'scripts/macos-package-worker.mjs'), output, repository], { cwd: stage, env, stdio: 'inherit' });
+  assertSourceRevision(head);
+  assertSourceSnapshot(source, snapshot);
   const compiled = buildInventory(stage);
   const paths = JSON.parse(readFileSync(join(work, 'artifacts.json'), 'utf8'));
   assertArtifacts(paths, output, metadata.version, arch);
-  const manifest = { format: 'temivo-macos-package', version: 1, head, arch, appVersion: metadata.version, versions, compiled, metadata };
+  const manifest = { format: 'temivo-macos-package', version: 1, head, arch, appVersion: metadata.version, versions, compiled, metadata, source: snapshot };
   writeFileSync(join(output, 'build-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
-  const { auditMacos } = await import('./macos-audit.mjs');
-  const report = await auditMacos(output);
+  const { auditMacos } = await import(pathToFileURL(join(source, 'scripts/macos-audit.mjs')).href);
+  const report = await auditMacos(output, repository);
+  assertSourceRevision(head);
+  assertSourceSnapshot(source, snapshot);
   writeFileSync(join(output, 'audit.json'), `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx' });
   console.log(JSON.stringify({ output: relative(repository, output), ...report }, null, 2));
   return output;

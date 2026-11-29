@@ -5,7 +5,7 @@ import { basename, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { appId, productName } from './macos-builder.config.mjs';
-import { assertArtifacts, assertHost, assertInside, buildInventory, compiledPath, outputRoot, packageMetadata, repository, run, sha256 } from './macos-package.mjs';
+import { assertArtifacts, assertHost, assertInside, assertSourceSnapshot, buildInventory, compiledPath, packageMetadata, repository, run, sha256 } from './macos-package.mjs';
 
 const forbidden = /(^|\/)(?:\.env(?:[./]|$)|node_modules|src|stories|tests?|coverage|node-drafts|ai-settings|provider-config|electron-builder|builder-effective|embedded\.provisionprofile)(?:[./-]|$)|\.(?:map|sqlite(?:-shm|-wal)?|db|pem|key|p12|pfx|mobileprovision|ts|tsx)$/i;
 const bundleRoots = /^(?:Contents|Contents\/(?:Info\.plist|PkgInfo|MacOS|MacOS\/Temivo|Frameworks(?:\/.*)?|Resources(?:\/.*)?))$/;
@@ -58,7 +58,7 @@ export function zipEntries(data, validate = assertArchivePaths) {
         local + 30 + localNameSize + data.readUInt16LE(local + 28) + compressed > cursor) throw new Error('ZIP local/central entry mismatch.');
     total += bytes;
     if (total > 2 * 1024 ** 3) throw new Error('ZIP expands beyond audit size bounds.');
-    entries.push({ name, bytes, type: mode & 0xf000, executable: (mode & 0o111) !== 0 });
+    entries.push({ name, bytes, type: mode & 0xf000, mode: mode & 0o7777 });
     cursor += entrySize;
   }
   if (cursor !== end) throw new Error('Unexpected ZIP directory data.');
@@ -120,8 +120,8 @@ export function auditZipBeforeExtraction(path, inventory, command = run) {
       if (entry.type !== 0xa000 || entry.bytes > 1024 ||
           command('/usr/bin/unzip', ['-p', path, entry.name]) !== expected.link) throw new Error('Unsafe or altered ZIP symlink.');
     } else if (expected.directory) {
-      if (entry.type !== 0x4000) throw new Error('ZIP directory type mismatch.');
-    } else if (entry.type !== 0x8000 || entry.bytes !== expected.bytes || entry.executable !== expected.executable) {
+      if (entry.type !== 0x4000 || entry.mode !== expected.mode) throw new Error('ZIP directory type or permission mismatch.');
+    } else if (entry.type !== 0x8000 || entry.bytes !== expected.bytes || entry.mode !== expected.mode) {
       throw new Error('ZIP file type, size or executable permission mismatch.');
     }
   }
@@ -151,12 +151,12 @@ export function bundleInventory(app) {
         assertInside(app, path);
         inventory[rel] = { link: readlinkSync(path) };
       } else if (stat.isDirectory()) {
-        inventory[rel] = { directory: true };
+        inventory[rel] = { directory: true, mode: stat.mode & 0o7777 };
         visit(path, rel);
       } else if (stat.isFile()) {
         bytes += stat.size;
         if (bytes > 2 * 1024 ** 3 || stat.size > 512 * 1024 ** 2) throw new Error('Bundle exceeds audit size bounds.');
-        inventory[rel] = { bytes: stat.size, executable: (stat.mode & 0o111) !== 0, sha256: sha256(path) };
+        inventory[rel] = { bytes: stat.size, mode: stat.mode & 0o7777, sha256: sha256(path) };
       } else throw new Error('Special file in app bundle.');
       if (Object.keys(inventory).length > 10_000) throw new Error('Bundle exceeds audit entry bounds.');
     }
@@ -177,6 +177,7 @@ export function validateManifest(manifest) {
   for (const [path, hash] of Object.entries(manifest.compiled)) {
     if (!compiledPath.test(path) || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid compiled-file manifest.');
   }
+  if (manifest.source && manifest.source.head !== manifest.head) throw new Error('Committed source snapshot HEAD differs from build provenance.');
 }
 
 export function auditAsar(path, manifest, api) {
@@ -216,7 +217,8 @@ export function auditBundle(app, manifest, asar, command = run) {
   const inventory = bundleInventory(app);
   const executable = join(app, 'Contents/MacOS/Temivo');
   const framework = join(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework');
-  if (!inventory['Contents/MacOS/Temivo']?.executable || !inventory['Contents/Resources/LICENSE.electron.txt']?.bytes ||
+  const modes = [executable, framework].map((path) => inventory[relative(app, path)]?.mode);
+  if (modes.some((mode) => !Number.isInteger(mode) || (mode & 0o100) === 0) || !inventory['Contents/Resources/LICENSE.electron.txt']?.bytes ||
       !inventory['Contents/Resources/LICENSES.chromium.html']?.bytes || !inventory['Contents/Resources/LICENSE.react.txt']?.bytes ||
       !inventory['Contents/Resources/LICENSE.react-dom.txt']?.bytes) throw new Error('Missing executable or supplied third-party licenses.');
   if (Object.keys(inventory).some((path) => path.startsWith('Contents/_CodeSignature') || path.includes('app.asar.unpacked'))) {
@@ -238,17 +240,19 @@ export function auditBundle(app, manifest, asar, command = run) {
   const application = auditAsar(join(app, 'Contents/Resources/app.asar'), manifest, asar);
   return {
     inventory,
-    summary: { entries: Object.keys(inventory).length, sha256: digest(JSON.stringify(inventory)), architectures, descriptions, minimumSystemVersion: plist.LSMinimumSystemVersion, application },
+    summary: { entries: Object.keys(inventory).length, sha256: digest(JSON.stringify(inventory)), architectures, modes, descriptions, minimumSystemVersion: plist.LSMinimumSystemVersion, application },
   };
 }
 
-export async function auditMacos(directory) {
+export async function auditMacos(directory, root = repository) {
   const arch = assertHost();
   const output = resolve(directory);
+  const outputRoot = join(root, 'apps/desktop/dist/macos');
   assertInside(outputRoot, output);
   if (output === outputRoot || lstatSync(output).isSymbolicLink()) throw new Error('Audit requires one generated packaging run.');
   const manifest = JSON.parse(readFileSync(join(output, 'build-manifest.json'), 'utf8'));
   validateManifest(manifest);
+  if (manifest.source) assertSourceSnapshot(join(output, 'work/source'), manifest.source);
   if (manifest.arch !== arch) throw new Error('Audit host architecture differs from the artifact.');
   assert.deepEqual(buildInventory(join(output, 'work/app')), manifest.compiled);
   const paths = ['dmg', 'zip'].map((ext) => join(output, `Temivo-${manifest.appVersion}-${arch}-unsigned.${ext}`));
@@ -291,7 +295,7 @@ export async function auditMacos(directory) {
   return {
     head: manifest.head, version: manifest.appVersion, arch, unsigned: true, launched: false,
     versions: manifest.versions, electronReference, bundle: summary,
-    artifacts: paths.map((path) => ({ path: relative(repository, path), bytes: lstatSync(path).size, sha256: sha256(path) })),
+    artifacts: paths.map((path) => ({ path: relative(root, path), bytes: lstatSync(path).size, sha256: sha256(path) })),
   };
 }
 

@@ -57,7 +57,7 @@ pnpm package:macos
 pnpm package:macos:audit apps/desktop/dist/macos/<version>-<arch>-<source-sha-prefix>-<run-id>
 ```
 
-Packaging does **not** launch Electron or Temivo. It requires macOS's `uname`, `lipo`, `file`,
+Packaging does **not** launch Electron or Temivo. It requires macOS's `uname`, `sysctl`, `tar`, `lipo`, `file`,
 `plutil`, `hdiutil`, `ditto` and `unzip`; missing tools/dependencies/build outputs, non-macOS hosts,
 unsupported architectures and Rosetta Node/host mismatches fail explicitly. Public Electron and
 builder tools can be downloaded on the first build. No cloud credentials, local `.env`, certificate,
@@ -65,6 +65,10 @@ provisioning profile, Xcode signing setup or Keychain access is needed. The Wind
 `electron-winstaller` install script is explicitly disabled, not approved.
 The supplied Electron 45 bundle declares macOS **13.0** as its minimum in `Info.plist`; the audit
 reports that value without claiming runtime acceptance on that version.
+Architecture checks use explicit `hw.optional.arm64` and `sysctl.proc_translated` signals, not
+`uname` alone: translated x64 Node is rejected even if translated `uname` also says `x86_64`.
+Missing/invalid hardware signals fail closed. The translation key may be absent only with an
+explicit Intel hardware signal; Apple Silicon requires the explicit native translation value.
 
 The pinned **electron-builder 26.18.0** programmatic API and **@electron/asar 4.3.4** are used,
 not the environment-loading builder CLI or the unreleased v27 schema. See the official
@@ -78,7 +82,14 @@ updater blockmap, so the ZIP is instead made with macOS `ditto`, without resourc
 attribute sidecars. No updater/blockmap target is invoked.
 
 Each run rebuilds main, preload and renderer in sequence into its own new `work/app/out`,
-using the production electron-vite config. It does not package old `apps/desktop/out` or collide
+using the committed production electron-vite config. Build inputs and packaging/audit scripts are
+extracted from the exact Git commit into `work/source`, with a bounded source allowlist, input
+hashes and read-only source files. Local/untracked configuration and tests are not captured.
+Installed dependencies remain the pinned public tooling; the core package is explicitly resolved
+to the captured core source, never the live workspace symlink. Compilation and its config/worker
+therefore do not read concurrently edited application source. HEAD and clean-checkout state are
+checked before/after capture, compilation, packager/ZIP stages and before successful audit evidence;
+changes fail explicitly. Captured source hashes are rechecked too. It does not package old `apps/desktop/out` or collide
 with that development build. Vite environment loading/exposure is disabled for all production
 targets (including a post-preset guard for electron-vite 5's renderer). The build/packager child
 receives a constructed environment and generated HOME/cache/temp directories, not inherited
@@ -95,10 +106,10 @@ Outputs are preserved locally in the printed ignored directory:
 | `Temivo-0.0.0-<arch>-unsigned.dmg` | Compressed drag-install disk image with `Temivo.app` and an `/Applications` link. |
 | `Temivo-0.0.0-<arch>-unsigned.zip` | ZIP containing the same complete app bundle, preserving executable permissions and internal symlinks. |
 | `mac-arm64/Temivo.app` or `mac/Temivo.app` | Unpacked Apple Silicon or Intel bundle for independent read-only inspection. |
-| `build-manifest.json` | Exact source SHA, numeric app version, host architecture, installed tooling versions and fresh compiled-file hashes. |
+| `build-manifest.json` | Exact source SHA and captured source hashes, numeric app version, host architecture, installed tooling versions and fresh compiled-file hashes. |
 | `audit.json` | Actual DMG/ZIP sizes **in bytes**, SHA-256 checksums, bundle/ASAR inventory hashes, native architecture and audit results. |
 | `builder-debug.yml` | Builder's generated file-pattern diagnostic, outside the distributables; not a loaded signing/configuration file. |
-| `work/` | This run's generated compiled staging app and public download caches; not included in either artifact. |
+| `work/` | Captured committed source/archive/manifest, generated compiled staging app and public download caches; not included in either artifact. |
 
 The CLI prints actual paths, sizes, hashes, version and architecture rather than a fixed size estimate.
 To check a downloaded/copied artifact separately, compare `shasum -a 256 <artifact>` with
@@ -123,6 +134,9 @@ verification and a temporary **read-only, no-browse/no-auto-open** mount check t
 link and compare the mounted bundle. Temporary inspection directories are cleaned after detach;
 packaged artifacts and build evidence stay available. Failure never becomes a skipped/successful
 package. These are tooling/archive checks, not runtime acceptance.
+File/directory permission bits are retained and compared exactly, not collapsed to "any execute
+bit". The main executable and Electron framework require owner-execute permission; changes such
+as `0755` to `0655` are rejected in the native tree, ZIP and mounted/extracted comparisons.
 
 The package identity is `io.github.futuleo.temivo`, product/application name **Temivo**. Electron's
 default packaged `userData` directory is therefore `~/Library/Application Support/Temivo`,
