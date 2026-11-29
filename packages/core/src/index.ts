@@ -68,3 +68,10 @@ export {
   recordMapHistory, remapHistoryNode, StaleHistoryError,
 } from './map-history';
 export type { HistoryEntry, IdentityRemapping, MapHistory } from './map-history';
+export {
+  assertPortableLibrary, BACKUP_LIMITS, importLibraryCopy, libraryIdentities,
+  parseLibraryBackup, PortableDataError, serializeLibraryBackup,
+} from './library-backup';
+export type { LibraryBackup } from './library-backup';
+export { assertExportDimensions, exportMapMarkdown, exportMapSvg, MAP_EXPORT_LIMITS } from './map-export';
+export type { SvgMapExport } from './map-export';

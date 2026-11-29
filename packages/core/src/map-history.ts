@@ -18,6 +18,7 @@ export interface MapHistory {
 export interface IdentityRemapping {
   readonly maps: ReadonlyMap<string, string>;
   readonly nodes: ReadonlyMap<string, { readonly mapId: string; readonly nodeId: string }>;
+  readonly collections?: ReadonlyMap<string, string>;
 }
 
 export class StaleHistoryError extends InvalidMindMapError {
@@ -143,15 +144,15 @@ function remapLibrary(library: MapLibrary, identities: IdentityRemapping): MapLi
       targetMapId: mapId(link.targetMapId),
     })),
     collections: library.collections.map((collection) => ({
-      ...collection, mapIds: collection.mapIds.map(mapId),
+      ...collection, id: identities.collections?.get(collection.id) ?? collection.id, mapIds: collection.mapIds.map(mapId),
     })),
   };
 }
 
 function allocateIdentities(
-  history: MapHistory, library: MapLibrary, target: MapLibrary, newId: () => string,
+  history: MapHistory, library: MapLibrary, target: MapLibrary, newId: () => string, reservedIds: readonly string[],
 ): IdentityRemapping {
-  const used = new Set<string>();
+  const used = new Set(reservedIds);
   for (const snapshot of [library, ...[...history.undo, ...history.redo].flatMap((entry) => [entry.before, entry.after])]) {
     for (const id of snapshot.retiredMapIds) used.add(id);
     for (const document of snapshot.documents) {
@@ -189,7 +190,12 @@ function allocateIdentities(
       }
     }
   }
-  return { maps, nodes };
+  const collections = new Map<string, string>();
+  const currentCollections = new Set(library.collections.map((collection) => collection.id));
+  for (const collection of target.collections) {
+    if (!currentCollections.has(collection.id)) collections.set(collection.id, fresh());
+  }
+  return { maps, nodes, collections };
 }
 
 function protectedMetadata(desired: NodeMetadata, revision: number): NodeMetadata {
@@ -313,7 +319,7 @@ function materialize(
 }
 
 export function applyMapHistory(
-  history: MapHistory, library: MapLibrary, direction: 'undo' | 'redo', newId: () => string,
+  history: MapHistory, library: MapLibrary, direction: 'undo' | 'redo', newId: () => string, reservedIds: readonly string[] = [],
 ): { readonly library: MapLibrary; readonly history: MapHistory; readonly identities: IdentityRemapping } {
   guard(history, library);
   const stack = history[direction];
@@ -321,7 +327,7 @@ export function applyMapHistory(
   if (!entry) throw new InvalidMindMapError(`There is no action to ${direction}.`);
   const source = direction === 'undo' ? entry.after : entry.before;
   const target = direction === 'undo' ? entry.before : entry.after;
-  const identities = allocateIdentities(history, library, target, newId);
+  const identities = allocateIdentities(history, library, target, newId, reservedIds);
   const current = remapLibrary(library, identities);
   const result = materialize(current, remapLibrary(source, identities),
     remapLibrary(target, identities), target, identities, library);

@@ -62,7 +62,7 @@ export function WorkspaceView({
     [workspace, settings.dirty, settings.saving]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (dialog || state.loading || state.saving || state.storageConflict || state.generation) return;
+      if (dialog || state.importPreview || state.filePending || state.loading || state.saving || state.storageConflict || state.generation) return;
       const editable = event.composedPath().some((target) => target instanceof HTMLElement &&
         (target.isContentEditable || target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]') !== null));
       handleHistoryShortcut(event, editable, {
@@ -72,7 +72,7 @@ export function WorkspaceView({
     };
     window.addEventListener('keydown', keydown);
     return () => window.removeEventListener('keydown', keydown);
-  }, [workspace, dialog, state.loading, state.saving, state.storageConflict, state.generation, state.undoLabel, state.redoLabel]);
+  }, [workspace, dialog, state.importPreview, state.filePending, state.loading, state.saving, state.storageConflict, state.generation, state.undoLabel, state.redoLabel]);
 
   const library = state.library;
   if (!library) {
@@ -120,6 +120,21 @@ export function WorkspaceView({
           </div>
         </div>
         <div className="global-notices">
+          <div role="toolbar" aria-label="Library files" className="actions">
+            <button type="button" disabled={disabled || state.filePending || state.dirty || !!state.generation}
+              onClick={() => void workspace.exportSaved('backup')}>Save library backup as…</button>
+            <button type="button" disabled={disabled || state.filePending || state.dirty || !!state.generation}
+              onClick={() => void workspace.previewImport()}>Import library copies…</button>
+            {state.page === 'world' && mapId && <>
+              <button type="button" disabled={disabled || state.filePending || state.dirty || !!state.generation} onClick={() => void workspace.exportSaved('svg', mapId)}>Export map SVG…</button>
+              <button type="button" disabled={disabled || state.filePending || state.dirty || !!state.generation} onClick={() => void workspace.exportSaved('png', mapId)}>Export map PNG…</button>
+              <button type="button" disabled={disabled || state.filePending || state.dirty || !!state.generation} onClick={() => void workspace.exportSaved('markdown', mapId)}>Export map Markdown…</button>
+            </>}
+          </div>
+          <p className="help">Files contain acknowledged saved fields only, never unapplied drafts, provider settings or keys. Save local changes first. Map images use automatic layout, not session camera/offsets; at most 512 nodes, 8,192 pixels per side and 16 million pixels. Oversized exports fail without truncation.</p>
+          {state.filePending && <Notice><span role="status">Preparing file operation… No automatic library replacement.</span></Notice>}
+          {state.fileError && <Notice tone="error">{state.fileError}</Notice>}
+          {state.fileNotice && <Notice>{state.fileNotice}</Notice>}
           {state.historyNotice && <Notice>{state.historyNotice}</Notice>}
           <Notice tone={state.recovery.error ? 'error' : undefined}>
             <div className="section-heading"><span role="status">{state.recovery.status === 'backed-up'
@@ -243,6 +258,17 @@ export function WorkspaceView({
           <p className="help">The central node starts with editable description, instructions, detail and depth fields. All linked worlds are separate maps.</p>
           <div className="actions dialog-actions"><button type="button" onClick={closeDialog}>Cancel</button><button type="submit" className="primary" disabled={disabled}>Create map</button></div>
         </form>
+      </Modal>}
+      {state.importPreview && <Modal title="Review library copy import" onClose={() => workspace.cancelImport()}>
+        <p>{state.importPreview.maps} maps, {state.importPreview.nodes} nodes, {state.importPreview.links} links, {state.importPreview.collections} collections, {state.importPreview.memberships} memberships.</p>
+        <p>Copies receive fresh identities. Existing maps, independent linked worlds and drafts stay intact. Imported AI nodes are protected as user-reviewed content.</p>
+        <p>Keys, provider settings, unapplied drafts, jobs and approvals are excluded. Nothing starts generating. Undo removes the imported copies, not your existing maps.</p>
+        <p>Limits: 8 MB JSON, 1,000 maps and 20,000 nodes. Images: at most 512 nodes, 8,192 pixels per side and 16 million pixels; oversized exports fail without truncation.</p>
+        <div className="actions dialog-actions">
+          <button type="button" disabled={state.filePending} onClick={() => workspace.cancelImport()}>Cancel import</button>
+          <button type="button" className="primary" disabled={disabled || state.filePending}
+            onClick={() => void workspace.confirmImport(state.importPreview!)}>Confirm import copies</button>
+        </div>
       </Modal>}
       {dialog?.kind === 'memberships' && <Modal title="Organize in collections" onClose={closeDialog}>
         <p className="help">Select any number of flat collections. Removing membership never deletes the map.</p>

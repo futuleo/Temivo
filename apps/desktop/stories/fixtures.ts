@@ -45,6 +45,7 @@ function forbidden(operation: string, violation = operation): never {
 
 export function deniedApi(): DesktopApi {
   return {
+    files: { openBackup: async () => forbidden('files.openBackup'), saveExport: async () => forbidden('files.saveExport') },
     platform: 'isolated-fixture',
     versions: { electron: 'not-running', chrome: 'browser-fixture', node: 'not-exposed' },
     maps: {

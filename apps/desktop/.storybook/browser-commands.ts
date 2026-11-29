@@ -4,6 +4,14 @@ import type { BrowserContext } from 'playwright';
 const violations = new WeakMap<BrowserContext, string[]>();
 
 export const browserCommands = {
+  validateExportPng: defineBrowserCommand(async ({ project }, data: string, width: number, height: number) => {
+    const module = await project.vite.ssrLoadModule('/src/main/export-png.ts');
+    const decode: unknown = module['decodeExportPng'];
+    if (typeof decode !== 'function') throw new Error('The fixture PNG validator did not load.');
+    const bytes: unknown = decode(data, width, height);
+    if (!(bytes instanceof Uint8Array)) throw new Error('The fixture PNG validator returned invalid output.');
+    return bytes.byteLength;
+  }),
   guardNetwork: defineBrowserCommand(async ({ page, context }) => {
     if (violations.has(context)) return;
     const denied: string[] = [];

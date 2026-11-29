@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { beginGeneration, createMapLibrary, createTopicMap } from '@temivo/core';
+import { beginGeneration, createMapLibrary, createTopicMap, serializeLibraryBackup } from '@temivo/core';
 
-import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
+import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, LIBRARY_FILE_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
 
 const startup = vi.hoisted(() => ({
   app: {
@@ -16,6 +16,10 @@ const startup = vi.hoisted(() => ({
   },
   showErrorBox: vi.fn(),
   showMessageBoxSync: vi.fn().mockReturnValue(0),
+  showOpenDialog: vi.fn(),
+  showSaveDialog: vi.fn(),
+  readBackupFile: vi.fn(),
+  writeExportFile: vi.fn(),
   loadDrafts: vi.fn().mockResolvedValue({ revision: 0, entries: [] }),
   saveDrafts: vi.fn().mockResolvedValue({ revision: 1, entries: [] }),
   closeDrafts: vi.fn(),
@@ -62,6 +66,7 @@ vi.mock('electron', () => ({
   app: startup.app,
   BrowserWindow: class {
     static getAllWindows() { return startup.windows; }
+    static fromWebContents(contents: unknown) { return startup.windows.find((window) => window.webContents === contents); }
     webContents = {
       mainFrame: {}, setWindowOpenHandler: vi.fn(), on: vi.fn(),
       isDestroyed: vi.fn().mockReturnValue(false), once: vi.fn(), removeListener: vi.fn(),
@@ -76,7 +81,8 @@ vi.mock('electron', () => ({
       startup.windows.push(this);
     }
   },
-  dialog: { showErrorBox: startup.showErrorBox, showMessageBoxSync: startup.showMessageBoxSync },
+  dialog: { showErrorBox: startup.showErrorBox, showMessageBoxSync: startup.showMessageBoxSync,
+    showOpenDialog: startup.showOpenDialog, showSaveDialog: startup.showSaveDialog },
   ipcMain: {
     handle: (channel: string, handler: (event: unknown, ...args: unknown[]) => Promise<unknown>) => {
       startup.handlers.set(channel, handler);
@@ -86,6 +92,10 @@ vi.mock('electron', () => ({
   shell: { openExternal: vi.fn() },
   safeStorage: startup.protection,
 }));
+vi.mock('./library-file-io', async (importOriginal) => {
+  const original = await importOriginal<typeof import('./library-file-io')>();
+  return { ...original, readBackupFile: startup.readBackupFile, writeExportFile: startup.writeExportFile };
+});
 vi.mock('./draft-recovery-store', async (importOriginal) => {
   const original = await importOriginal<typeof import('./draft-recovery-store')>();
   return { ...original, DraftRecoveryStore: class {
@@ -199,7 +209,7 @@ it('registers fixed channels, keeps sandbox defaults and closes storage on quit 
   await import('./index');
   await vi.waitFor(() => expect(startup.createWindow).toHaveBeenCalledOnce());
   expect([...startup.handlers.keys()].sort()).toEqual([
-    ...Object.values(MIND_MAP_CHANNELS), ...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS),
+    ...Object.values(MIND_MAP_CHANNELS), ...Object.values(AI_CHANNELS), ...Object.values(DRAFT_RECOVERY_CHANNELS), ...Object.values(LIBRARY_FILE_CHANNELS),
   ].sort());
   expect(startup.createSettings).toHaveBeenCalledWith(
     '/tmp/temivo-startup-test/ai-settings.json', expect.objectContaining({
@@ -234,6 +244,30 @@ it('registers fixed channels, keeps sandbox defaults and closes storage on quit 
   close();
   expect(startup.closeStorage).toHaveBeenCalledOnce();
   expect(startup.closeDrafts).toHaveBeenCalledOnce();
+});
+
+it('wires owned native file dialogs and fixture-only IO without storage/settings side effects', async () => {
+  await import('./index');
+  await vi.waitFor(() => expect(startup.createWindow).toHaveBeenCalledOnce());
+  const window = startup.windows[0]!;
+  const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+  const backup = serializeLibraryBackup(createMapLibrary());
+  startup.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: ['/tmp/fixture.json'], bookmarks: [] });
+  startup.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: '/tmp/export.json', bookmark: '' });
+  startup.readBackupFile.mockResolvedValueOnce(backup);
+  startup.writeExportFile.mockResolvedValueOnce(undefined);
+  expect(await startup.handlers.get(LIBRARY_FILE_CHANNELS.open)?.(event)).toMatchObject({ ok: true });
+  expect(await startup.handlers.get(LIBRARY_FILE_CHANNELS.save)?.(event, { kind: 'backup', content: backup })).toMatchObject({ ok: true });
+  expect(startup.showOpenDialog).toHaveBeenCalledWith(window, expect.objectContaining({
+    properties: ['openFile'], filters: [{ name: 'Temivo library backup', extensions: ['json'] }],
+  }));
+  expect(startup.showSaveDialog).toHaveBeenCalledWith(window, expect.objectContaining({
+    defaultPath: 'temivo-export.json', filters: [{ name: 'Temivo export', extensions: ['json'] }],
+  }));
+  expect(startup.readBackupFile).toHaveBeenCalledWith('/tmp/fixture.json');
+  expect(startup.saveLibrary).not.toHaveBeenCalled();
+  expect(startup.readForRequest).not.toHaveBeenCalled();
+  expect(startup.getSettings).not.toHaveBeenCalled();
 });
 
 it('authorizes only an owned live main frame before every new channel accesses storage', async () => {

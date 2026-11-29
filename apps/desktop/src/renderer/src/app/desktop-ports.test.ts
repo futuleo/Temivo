@@ -22,6 +22,7 @@ describe('real library bridge adapter with injected IPC', () => {
   it('wires the independent recovery DTO/CAS and rejects transport failures without accessing settings', async () => {
     const ai = aiFixture();
     const api: DesktopApi = {
+      files: { openBackup: vi.fn(), saveExport: vi.fn() },
       drafts: {
         load: vi.fn(async () => ({ ok: true as const, value: { entries: [], revision: 5 } })),
         save: vi.fn(async (entries, revision) => ({ ok: true as const, value: { entries, revision: revision + 1 } })),
@@ -102,6 +103,7 @@ describe('real library bridge adapter with injected IPC', () => {
       return { ok: true, value: [{ kind: 'upsert', nodeId: 'branch', parentId: 'root', text: 'Injected branch', description: 'Fixture response' }] };
     });
     const api: DesktopApi = {
+      files: { openBackup: vi.fn(), saveExport: vi.fn() },
       drafts: {
         load: vi.fn(async () => ({ ok: true as const, value: { revision: 0, entries: [] } })),
         save: vi.fn(async (entries, revision) => ({ ok: true as const, value: { revision: revision + 1, entries } })),

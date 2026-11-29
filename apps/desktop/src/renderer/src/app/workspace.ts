@@ -4,20 +4,28 @@ import {
   navigateBack, navigateToBreadcrumb, planGeneration, reconcileNavigation, removeCollection,
   removeCollectionMember, removeMap, removeNode, renameCollection, renameMap, reparentNode,
   recordMapHistory, remapHistoryNode, startNavigation, unlinkMap,
+  exportMapSvg, importLibraryCopy, libraryIdentities, parseLibraryBackup, serializeLibraryBackup,
 } from '@temivo/core';
 import type {
   GenerationChange, GenerationMode, GenerationPlan, GenerationRequest, MapDocument, MapLibrary,
   IdentityRemapping, MapHistory, NavigationPath, PendingGenerationConflicts,
+  LibraryBackup, SvgMapExport,
 } from '@temivo/core';
 import {
   boundedCamera, boundedOffset, createNodeDraft, draftEdit, isDraftDirty, nodeFields, nodeFingerprint, parentChoices, pruneCanvasPresentations, visibleDepth,
 } from '../entities/map';
 import type { CanvasCamera, CanvasPresentation, NodeDraft, NodeFields, Point } from '../entities/map';
 import type { LibrarySnapshot, RecoveryEntry } from '../../../shared/desktop-api';
+import type { ExportRequest, FileOutcome } from '../../../shared/library-files-api';
 import { DraftRecovery } from './draft-recovery';
 import type { RecoveryConflict, RecoveryPorts, RecoveryState } from './draft-recovery';
 
 export interface WorkspacePorts extends RecoveryPorts {
+  readonly files?: {
+    openBackup(): Promise<FileOutcome<string>>;
+    saveExport(request: ExportRequest): Promise<FileOutcome<null>>;
+    rasterize(svg: SvgMapExport): Promise<string>;
+  };
   load(): Promise<LibrarySnapshot>;
   save(library: MapLibrary, expectedRevision: number): Promise<LibrarySnapshot>;
   generate(request: GenerationRequest): Promise<readonly GenerationChange[]>;
@@ -40,6 +48,10 @@ export interface ProposalEntry {
 }
 
 export interface WorkspaceState {
+  readonly filePending: boolean;
+  readonly fileNotice: string | null;
+  readonly fileError: string | null;
+  readonly importPreview: ImportPreview | null;
   readonly library: MapLibrary | null;
   readonly revision: number | null;
   readonly loading: boolean;
@@ -65,6 +77,16 @@ export interface WorkspaceState {
   readonly redoLabel: string | null;
   readonly historyNotice: string | null;
   readonly canvasPresentations: ReadonlyMap<string, CanvasPresentation>;
+}
+
+export interface ImportPreview {
+  readonly backup: LibraryBackup;
+  readonly guard: string;
+  readonly maps: number;
+  readonly nodes: number;
+  readonly links: number;
+  readonly collections: number;
+  readonly memberships: number;
 }
 
 function draftKey(mapId: string, nodeId: string): string {
@@ -97,6 +119,7 @@ function errorMessage(error: unknown, fallback: string): string {
 
 export class Workspace {
   private state: WorkspaceState = {
+    filePending: false, fileNotice: null, fileError: null, importPreview: null,
     library: null, revision: null, loading: true, saving: false, dirty: false,
     storageConflict: false, error: null, saveError: null, page: 'library',
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
@@ -111,6 +134,10 @@ export class Workspace {
   private readonly appliedDrafts = new Map<string, { entry: DraftEntry }>();
   private history: MapHistory | null = null;
   private navigationMemory: NavigationPath | null = null;
+  private savedSnapshot: LibrarySnapshot | null = null;
+  private fileAttempt = 0;
+  private confirmingImport = false;
+  private readonly observedIdentities = new Set<string>();
 
   constructor(private readonly ports: WorkspacePorts) {
     this.recovery = new DraftRecovery(ports, (entries) => this.restoreDrafts(entries),
@@ -190,6 +217,8 @@ export class Workspace {
     this.update({ loading: true, error: null });
     try {
       const snapshot = await this.ports.load();
+      this.savedSnapshot = snapshot;
+      for (const id of libraryIdentities(snapshot.library)) this.observedIdentities.add(id);
       this.history = createMapHistory(snapshot.library);
       const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, entry] of this.state.drafts) {
@@ -212,10 +241,12 @@ export class Workspace {
     if (this.state.loading) throw new Error('Wait for the library reload before applying changes. Your draft has been kept.');
     if (this.state.saving || this.saveTask) throw new Error('Wait for the current save before changing the library. You can keep typing in your draft.');
     if (this.state.storageConflict) throw new Error('Resolve the storage version conflict before applying more library changes. Your drafts are still editable.');
+    if (this.confirmingImport) throw new Error('Wait for the reviewed import to finish. Your drafts are still editable.');
     return this.state.library;
   }
 
   private setLibrary(library: MapLibrary, patch: Partial<WorkspaceState> = {}): void {
+    for (const id of libraryIdentities(library)) this.observedIdentities.add(id);
     const previousPath = patch.path === undefined ? this.state.path : patch.path;
     const path = previousPath ? reconcileNavigation(library, previousPath) : null;
     const drafts = new Map(patch.drafts ?? this.state.drafts);
@@ -238,7 +269,8 @@ export class Workspace {
       proposals: patch.proposals ?? new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
       page: (patch.page ?? this.state.page) === 'world' && !path ? 'library' : patch.page ?? this.state.page,
       expandedWorlds: (patch.expandedWorlds ?? this.state.expandedWorlds).filter((id) => library.documents.some((document) => document.map.id === id)),
-      collectionId: library.collections.some((item) => item.id === this.state.collectionId) ? this.state.collectionId : null,
+      collectionId: library.collections.some((item) => item.id === (patch.collectionId === undefined ? this.state.collectionId : patch.collectionId))
+        ? patch.collectionId === undefined ? this.state.collectionId : patch.collectionId : null,
     });
   }
 
@@ -282,6 +314,7 @@ export class Workspace {
       if (snapshot.revision !== revision + 1 || historyLibraryKey(snapshot.library) !== historyLibraryKey(library)) {
         throw new Error('Unexpected library save acknowledgment. Local content and drafts have been retained.');
       }
+      this.savedSnapshot = snapshot;
       const drafts = new Map(this.state.drafts);
       const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       for (const [key, applied] of submittedDrafts) {
@@ -319,6 +352,7 @@ export class Workspace {
     await this.cancelGeneration();
     try {
       const snapshot = await this.ports.load();
+      this.savedSnapshot = snapshot;
       const drafts = new Map(this.state.drafts);
       const retainedDraftKeys = new Set(this.state.retainedDraftKeys);
       const protectedDrafts = new Set([
@@ -365,6 +399,139 @@ export class Workspace {
   showLibrary(collectionId: string | null = null): void {
     this.navigationMemory = null;
     this.update({ page: 'library', collectionId, query: '' });
+  }
+
+  private fileGuard(): string {
+    return JSON.stringify([
+      this.state.library ? historyLibraryKey(this.state.library) : null, this.state.revision,
+      this.state.page, this.state.path, this.state.collectionId, [...this.state.selectedNodes],
+      [...this.state.drafts], [...this.state.retainedDraftKeys], this.state.generation,
+      this.state.recovery.conflicts, this.state.recovery.retained,
+    ]);
+  }
+
+  private exportSnapshot(): LibrarySnapshot {
+    if (!this.ports.files) throw new Error('File operations are unavailable in this session.');
+    if (!this.savedSnapshot || !this.state.library || this.state.loading || this.state.saving ||
+      this.state.dirty || this.state.storageConflict || this.state.generation || this.state.filePending) {
+      throw new Error('Save applied library changes and finish pending work before exporting. Unapplied drafts are never included.');
+    }
+    if (this.savedSnapshot.revision !== this.state.revision ||
+      historyLibraryKey(this.savedSnapshot.library) !== historyLibraryKey(this.state.library)) {
+      throw new Error('The acknowledged saved snapshot does not match this library. No file was exported.');
+    }
+    return this.savedSnapshot;
+  }
+
+  async exportSaved(format: 'backup' | 'svg' | 'png' | 'markdown', mapId?: string): Promise<void> {
+    if (this.state.filePending) {
+      this.update({ fileError: 'Wait for the pending file operation before exporting.' });
+      return;
+    }
+    this.update({ fileNotice: null, fileError: null });
+    try {
+      const snapshot = this.exportSnapshot();
+      const files = this.ports.files!;
+      let request: ExportRequest;
+      if (format === 'backup') request = { kind: 'backup', content: serializeLibraryBackup(snapshot.library) };
+      else {
+        if (!mapId || !snapshot.library.documents.some((document) => document.map.id === mapId)) {
+          throw new Error('Select an existing saved map before exporting.');
+        }
+        if (format === 'png') {
+          const svg = exportMapSvg(snapshot.library, mapId);
+          this.update({ filePending: true, fileError: null, fileNotice: null });
+          request = { kind: 'png', data: await files.rasterize(svg), width: svg.width, height: svg.height };
+        } else request = { kind: 'map', library: snapshot.library, mapId, format };
+      }
+      this.update({ filePending: true, fileError: null, fileNotice: null });
+      const result = await files.saveExport(request);
+      this.update({ fileNotice: result.status === 'cancelled' ? 'Export cancelled. No file was saved.'
+        : `Exported acknowledged saved revision ${snapshot.revision}. Unapplied drafts, provider settings and keys are excluded; active jobs are not portable. Map images use automatic layout.` });
+    } catch (error) {
+      this.update({ fileError: errorMessage(error, 'File export failed. No library content was changed.') });
+    } finally { this.update({ filePending: false }); }
+  }
+
+  async previewImport(): Promise<void> {
+    if (this.state.filePending) return;
+    const attempt = ++this.fileAttempt;
+    this.update({ fileNotice: null, fileError: null, importPreview: null });
+    try {
+      this.exportSnapshot();
+      const guard = this.fileGuard();
+      this.update({ filePending: true, importPreview: null, fileError: null, fileNotice: null });
+      const result = await this.ports.files!.openBackup();
+      if (attempt !== this.fileAttempt) return;
+      if (result.status === 'cancelled') {
+        this.update({ fileNotice: 'Import cancelled. No library content was changed.' });
+        return;
+      }
+      if (this.fileGuard() !== guard) throw new Error('The library, selection or drafts changed while opening the file. Open it again to review.');
+      const backup = parseLibraryBackup(result.value);
+      const library = backup.library;
+      this.update({ importPreview: {
+        backup, guard, maps: library.documents.length,
+        nodes: library.documents.reduce((sum, document) => sum + document.map.nodes.length, 0),
+        links: library.links.length, collections: library.collections.length,
+        memberships: library.collections.reduce((sum, collection) => sum + collection.mapIds.length, 0),
+      } });
+    } catch (error) {
+      this.update({ fileError: errorMessage(error, 'Could not preview this backup. No library content was changed.') });
+    } finally { this.update({ filePending: false }); }
+  }
+
+  cancelImport(): void {
+    if (this.confirmingImport) return;
+    this.fileAttempt += 1;
+    this.update({ importPreview: null, fileNotice: 'Import cancelled. No library content was changed.' });
+  }
+
+  async confirmImport(reviewed: ImportPreview): Promise<boolean> {
+    if (this.state.filePending) return false;
+    this.update({ fileNotice: null, fileError: null });
+    try {
+      this.exportSnapshot();
+      if (this.state.importPreview !== reviewed || this.fileGuard() !== reviewed.guard) {
+        throw new Error('This import preview is stale. Open the file again and review before confirming.');
+      }
+      this.confirmingImport = true;
+      this.update({ filePending: true, fileError: null });
+      const remote = await this.ports.load();
+      if (this.state.importPreview !== reviewed || this.fileGuard() !== reviewed.guard) {
+        throw new Error('The reviewed import no longer matches the local or saved library. No content was imported; explicitly reconcile and review again.');
+      }
+      if (remote.revision !== this.state.revision || historyLibraryKey(remote.library) !== historyLibraryKey(this.state.library!)) {
+        this.history = createMapHistory(this.state.library!);
+        this.update({ storageConflict: true, undoLabel: null, redoLabel: null,
+          saveError: 'The saved library changed after import review. No copies were applied. Explicitly reload the saved version before reviewing again.',
+          historyNotice: 'Session Undo/Redo was cleared after detecting a storage conflict. Local content and recovery drafts remain; reload requires explicit confirmation.' });
+        throw new Error('The reviewed import no longer matches the saved library. No content was imported.');
+      }
+      const before = this.state.library!;
+      const reserved = [
+        ...this.observedIdentities,
+        ...[...(this.history?.undo ?? []), ...(this.history?.redo ?? [])].flatMap((entry) =>
+          [...libraryIdentities(entry.before), ...libraryIdentities(entry.after)]),
+        ...[...this.state.drafts.values(), ...this.state.recovery.retained,
+          ...this.state.recovery.conflicts.flatMap((conflict) => [conflict.local, conflict.stored]
+            .filter((entry): entry is DraftEntry => entry !== null))].flatMap((entry) => [entry.mapId, entry.nodeId]),
+      ];
+      const after = importLibraryCopy(before, reviewed.backup, () => this.ports.newId(), reserved);
+      for (const id of libraryIdentities(reviewed.backup.library)) this.observedIdentities.add(id);
+      this.recordHistory(before, after, 'Import library copies');
+      this.setLibrary(after, { importPreview: null });
+      const saved = await this.save();
+      this.update({ fileNotice: saved ? 'Imported copies saved. Existing maps and drafts were retained; Undo removes the copies.'
+        : 'Imported copies are retained locally but NOT saved. Retry the same save, or explicitly reconcile a version conflict. Drafts were retained.' });
+      return saved;
+    } catch (error) {
+      this.update({ importPreview: null, fileError: errorMessage(error, 'Import failed. Existing library content and drafts were retained.') });
+      return false;
+    } finally {
+      this.confirmingImport = false;
+      this.update({ filePending: false });
+    }
   }
 
   showSettings(): void { this.navigationMemory = null; this.update({ page: 'settings' }); }
@@ -655,6 +822,7 @@ export class Workspace {
     })) } : null;
     this.navigationMemory = rememberedPath ? path : null;
     return { drafts, retainedDraftKeys, selectedNodes, expandedNodes, path,
+      collectionId: this.state.collectionId === null ? null : identities.collections?.get(this.state.collectionId) ?? this.state.collectionId,
       page: rememberedPath && path && this.state.page !== 'settings' ? 'world' : this.state.page,
       expandedWorlds: this.state.expandedWorlds.map((id) => identities.maps.get(id) ?? id) };
   }
@@ -664,7 +832,7 @@ export class Workspace {
       if (this.state.generation) throw new Error('Finish or cancel generation before using Undo/Redo. Typed drafts are retained.');
       const library = this.available();
       if (!this.history) throw new Error('Session history is not initialized.');
-      const result = applyMapHistory(this.history, library, direction, () => this.ports.newId());
+      const result = applyMapHistory(this.history, library, direction, () => this.ports.newId(), [...this.observedIdentities]);
       this.history = result.history;
       this.setLibrary(result.library, {
         ...this.remapHistoryState(result.identities, result.library), proposals: new Map(),

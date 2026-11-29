@@ -12,6 +12,8 @@ import { registerMindMapIpc } from './mind-map-ipc';
 import { SqliteMindMapRepository } from './mind-map-repository';
 import { DraftRecoveryStore } from './draft-recovery-store';
 import { registerDraftRecoveryIpc } from './draft-recovery-ipc';
+import { registerLibraryFilesIpc } from './library-files-ipc';
+import { readBackupFile, writeExportFile } from './library-file-io';
 
 const rendererDevUrl = process.env['ELECTRON_RENDERER_URL'];
 const ownedWindows = new Set<BrowserWindow>();
@@ -90,6 +92,16 @@ void app.whenReady().then(() => {
     event.senderFrame !== null && event.senderFrame === event.sender.mainFrame &&
     [...ownedWindows].some((window) => !window.isDestroyed() && window.webContents === event.sender);
   registerMindMapIpc(repository, isTrustedSender);
+  registerLibraryFilesIpc({
+    open: (event) => dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender)!, {
+      title: 'Import library copies', properties: ['openFile'], filters: [{ name: 'Temivo library backup', extensions: ['json'] }],
+    }),
+    save: (event, extension) => dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender)!, {
+      title: 'Save exported file', defaultPath: `temivo-export.${extension}`,
+      filters: [{ name: 'Temivo export', extensions: [extension] }],
+    }),
+    read: readBackupFile, write: writeExportFile,
+  }, isTrustedSender);
   const drafts = new DraftRecoveryStore(join(dataDirectory, 'node-drafts.sqlite'));
   registerDraftRecoveryIpc(drafts, isTrustedSender);
   ai = registerAiIpc({

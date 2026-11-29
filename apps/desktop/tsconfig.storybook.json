@@ -5,5 +5,5 @@
     "jsx": "react-jsx",
     "types": ["node", "vite/client", "@vitest/browser-playwright"]
   },
-  "include": [".storybook/**/*", "stories/**/*", "src/renderer/src/env.d.ts", "src/workspace-history.integration.test.ts"]
+  "include": [".storybook/**/*", "stories/**/*", "src/renderer/src/env.d.ts", "src/workspace-*.integration.test.ts"]
 }

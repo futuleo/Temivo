@@ -163,6 +163,58 @@ They do **not** certify actual Electron startup/display behavior, OS-protected c
 real userData durability, real provider/protocol acceptance, packaging or synchronization.
 Actual application and live-provider acceptance still require the user's separate permission.
 
+## Portable library files (Stage 4)
+
+**Save library backup as…** writes an acknowledged saved library, not an unacknowledged local
+snapshot. Save/retry applied changes first. Unapplied node drafts (including recovery checkpoints),
+provider configuration, keys/ciphertext, generation jobs and approval receipts are never included.
+The file is plaintext saved map content; handle it accordingly. Export does not save or alter maps.
+
+The portable JSON envelope is exactly `{ "format": "temivo-library", "version": 1, "library": ... }`.
+Its library preserves saved map titles, every node's full text, descriptions and generation
+contexts, provenance and baselines, document/node revisions, generation sequences, tombstones,
+independent links (including cycles), flat collections and many-to-many memberships. Active
+generation tokens are explicitly set to `null`; neither opening nor importing a backup resumes
+work. Storage CAS revisions are device-local and are not part of the portable format.
+
+**Import library copies…** opens a native JSON picker, previews counts and warnings, and requires
+**Confirm import copies** before any domain write. Import is additive, never replacement: maps,
+nodes, collections, tombstones and missing historical AI references receive injected fresh
+identities; parents, links, memberships, anchors and baseline parents are remapped consistently.
+Imported AI nodes are user-protected, with node/document revisions and generation sequences
+advanced. Existing content, navigation, unapplied/stale/orphan drafts and recovery stay intact.
+Selection, draft/library edits and local/remote snapshot changes invalidate review. Confirmation
+rechecks the saved snapshot, then uses ordinary CAS saving; a later CAS race never overwrites
+another window. Ordinary failed writes retain copies/history locally for an explicit same-CAS retry;
+version conflicts retain content and follow the existing explicit reconciliation/history-reset policy.
+Session Undo removes the copies. Redo restores fresh map, node **and collection** identities.
+
+In a world, **Export map SVG… / PNG… / Markdown…** includes full saved fields and hierarchy/link
+references, not clipped card snippets. Images use a deterministic automatic curved-edge layout,
+including saved folded descendants; session camera, offsets and folds are not portable domain
+data. Markdown also includes provenance/baselines and contexts. Text is escaped, SVG is generated
+without scripts, external resources, images, fonts or executable markup, and PNG is rasterized
+locally using the existing renderer CSP. Main independently validates actual PNG signature,
+dimensions, chunks/CRC, decoded size and filters before saving.
+
+Bounds fail explicitly without partial imports or truncated "full map" success: JSON/text file IO
+is at most 8,000,000 bytes, portable input at most 8,000,000 characters / 16 nesting levels /
+1,000,000 values, 200,000 characters per string, 1,000 maps, 20,000 total nodes and 2,000 collections.
+Fresh identity allocation is capped at 100,000 observed/reserved/source/new IDs. Map formats are
+limited to 512 nodes and 1,000,000 output characters; images additionally allow at most 8,192 pixels
+per side and 16,000,000 pixels total. Legal domain maps can exceed these export limits or contain
+non-XML text; export reports failure rather than crashing or dropping saved content. Duplicate
+JSON keys, extra fields, unsupported versions and malformed data are rejected.
+
+Filesystem/native dialogs live in main behind two fixed typed IPC channels. Live own-window/main
+frame authorization precedes parsing/dialog/file access and is rechecked after dialogs. Renderer
+requests contain data/format, never raw filesystem paths. Native cancellation is distinct from
+success, failures are sanitized, and same-directory temporary writes are flushed then atomically
+renamed where supported. Tests use fresh temporary files, in-memory SQLite, mocked native dialogs
+and isolated guarded Chromium/Storybook file-selection fixtures, including real PNG validation.
+They do not launch Electron, touch real user files/settings/credentials, or certify OS-dialog
+acceptance or platform filesystem durability.
+
 ## Architecture
 
 ```

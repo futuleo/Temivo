@@ -2,6 +2,7 @@ import type { AiApi, AiSettingsUpdate, DesktopApi, MindMapsApi } from '../../../
 import { DesktopPortError } from './workspace';
 import type { WorkspacePorts } from './workspace';
 import type { SettingsPorts } from './settings';
+import { rasterizeMapSvg } from './export-png';
 
 type BridgeResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -33,6 +34,11 @@ export function createWorkspacePorts(api: DesktopApi, newId: () => string = () =
     saveDrafts: (entries, expectedRevision) => invokeBridge(() => api.drafts.save(entries, expectedRevision)),
     generate: (request) => invokeBridge(() => api.ai.generate(request)),
     cancel: async (mapId, sequence) => { await invokeBridge(() => api.ai.cancelGeneration(mapId, sequence)); },
+    files: {
+      openBackup: () => invokeBridge(() => api.files.openBackup()),
+      saveExport: (request) => invokeBridge(() => api.files.saveExport(request)),
+      rasterize: rasterizeMapSvg,
+    },
     newId,
   };
 }

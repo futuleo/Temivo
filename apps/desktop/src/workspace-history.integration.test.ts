@@ -510,6 +510,13 @@ describe('session Undo/Redo over isolated real SQLite library and draft stores',
 
   it('round-trips every collection and world-link action through repository CAS without altering independent map content', async () => {
     const { workspace } = await setup();
+    const compareCollections = (actual: MapLibrary['collections'], expected: MapLibrary['collections'], restored: readonly string[]) => {
+      expect(actual.map(({ title, mapIds }) => ({ title, mapIds }))).toEqual(expected.map(({ title, mapIds }) => ({ title, mapIds })));
+      expected.forEach((collection, index) => {
+        if (restored.includes(collection.id)) expect(actual[index]!.id).not.toBe(collection.id);
+        else expect(actual[index]!.id).toBe(collection.id);
+      });
+    };
     const roundTrip = async (label: string, action: () => void) => {
       const before = workspace.getSnapshot().library!;
       action();
@@ -519,12 +526,14 @@ describe('session Undo/Redo over isolated real SQLite library and draft stores',
       expect(workspace.undo()).toBe(true);
       await workspace.save();
       expect(workspace.getSnapshot().library?.links).toEqual(before.links);
-      expect(workspace.getSnapshot().library?.collections).toEqual(before.collections);
+      compareCollections(workspace.getSnapshot().library!.collections, before.collections,
+        before.collections.filter((item) => !after.collections.some((other) => other.id === item.id)).map((item) => item.id));
       expect(workspace.getSnapshot().library?.documents.map((document) => document.map)).toEqual(before.documents.map((document) => document.map));
       expect(workspace.redo()).toBe(true);
       await workspace.save();
       expect(workspace.getSnapshot().library?.links).toEqual(after.links);
-      expect(workspace.getSnapshot().library?.collections).toEqual(after.collections);
+      compareCollections(workspace.getSnapshot().library!.collections, after.collections,
+        after.collections.filter((item) => !before.collections.some((other) => other.id === item.id)).map((item) => item.id));
       expect(workspace.getSnapshot().library?.documents.map((document) => document.map)).toEqual(after.documents.map((document) => document.map));
     };
     await roundTrip('Attach world link', () => workspace.linkWorld('one', 'root', 'two'));

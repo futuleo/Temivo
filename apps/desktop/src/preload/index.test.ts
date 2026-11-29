@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 
 import { beginGeneration, createMapLibrary, createTopicMap } from '@temivo/core';
 
-import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
+import { AI_CHANNELS, DRAFT_RECOVERY_CHANNELS, LIBRARY_FILE_CHANNELS, MIND_MAP_CHANNELS } from '../shared/desktop-api';
 import type { DesktopApi } from '../shared/desktop-api';
 
 const bridge = vi.hoisted(() => ({
@@ -21,7 +21,8 @@ it('exposes only the typed API and invokes fixed map channels', async () => {
   if (!exposed) throw new Error('The preload bridge was not exposed.');
   const [name, api] = exposed;
   expect(name).toBe('temivo');
-  expect(Object.keys(api).sort()).toEqual(['ai', 'drafts', 'maps', 'platform', 'versions']);
+  expect(Object.keys(api).sort()).toEqual(['ai', 'drafts', 'files', 'maps', 'platform', 'versions']);
+  expect(Object.keys(api.files).sort()).toEqual(['openBackup', 'saveExport']);
   expect(Object.keys(api.drafts).sort()).toEqual(['load', 'save']);
   expect(Object.keys(api.ai).sort()).toEqual(['cancelGeneration', 'generate', 'getSettings', 'updateSettings']);
   expect(Object.keys(api.maps).sort()).toEqual([
@@ -52,6 +53,8 @@ it('exposes only the typed API and invokes fixed map channels', async () => {
   await api.ai.cancelGeneration('map', request.sequence);
   await api.drafts.load();
   await api.drafts.save([], 7);
+  await api.files.openBackup();
+  await api.files.saveExport({ kind: 'backup', content: '{}' });
   expect(bridge.invoke.mock.calls).toEqual([
     [MIND_MAP_CHANNELS.list],
     [MIND_MAP_CHANNELS.get, 'map'],
@@ -68,5 +71,7 @@ it('exposes only the typed API and invokes fixed map channels', async () => {
     [AI_CHANNELS.cancelGeneration, 'map', request.sequence],
     [DRAFT_RECOVERY_CHANNELS.load],
     [DRAFT_RECOVERY_CHANNELS.save, [], 7],
+    [LIBRARY_FILE_CHANNELS.open],
+    [LIBRARY_FILE_CHANNELS.save, { kind: 'backup', content: '{}' }],
   ]);
 });

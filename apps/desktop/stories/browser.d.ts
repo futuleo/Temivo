@@ -2,6 +2,7 @@ import type { browserCommands } from '../.storybook/browser-commands';
 
 declare module 'vitest/browser' {
   interface BrowserCommands {
+    validateExportPng: (data: string, width: number, height: number) => Promise<number>;
     guardNetwork: () => Promise<void>;
     networkViolations: () => Promise<string[]>;
     dragBoard: (delta: { x: number; y: number }, cancel: boolean, hold?: boolean) => Promise<void>;

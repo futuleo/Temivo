@@ -190,6 +190,7 @@ describe('assembled application presentation without a DOM or running app', () =
 
   it('connects the actual root entry without making IPC or provider calls during server rendering', () => {
     const api: DesktopApi = {
+      files: { openBackup: vi.fn(), saveExport: vi.fn() },
       drafts: { load: vi.fn(), save: vi.fn() },
       maps: {
         loadLibrary: vi.fn(), saveLibrary: vi.fn(), list: vi.fn(), get: vi.fn(), save: vi.fn(),
