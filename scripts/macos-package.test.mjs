@@ -180,8 +180,11 @@ test('mock packager gets only the explicit API options and failure propagates', 
   const { root } = compiledFixture(t);
   const paths = ['dmg', 'zip'].map((ext) => join(root, `Temivo-0.0.0-arm64-unsigned.${ext}`));
   for (const path of paths) writeFileSync(path, Buffer.alloc(2048));
-  const targets = Platform.MAC.createTarget(['dmg', 'zip'], Arch.arm64);
-  const input = { targets, output: root, stage: root, metadata, versions: { electron: '45.2.1' }, arch: 'arm64' };
+  const targets = Platform.MAC.createTarget(['dmg'], Arch.arm64);
+  const input = { targets, output: root, stage: root, metadata, versions: { electron: '45.2.1' }, arch: 'arm64', zip: (tool, args) => {
+    assert.equal(tool, '/usr/bin/ditto');
+    assert.deepEqual(args, ['-c', '-k', '--keepParent', '--norsrc', '--noextattr', '--noacl', join(root, 'mac-arm64/Temivo.app'), paths[1]]);
+  } };
   let calls = 0;
   const result = await buildDistributables({ ...input, build: async (options) => {
     calls++;
@@ -190,12 +193,14 @@ test('mock packager gets only the explicit API options and failure propagates', 
     assert.equal(options.targets, targets);
     assert.equal(options.config.mac.identity, null);
     assert.equal(options.config.dmg.sign, false);
-    return paths;
+    return [paths[0]];
   } });
   assert.deepEqual(result, paths);
   assert.equal(calls, 1);
   await assert.rejects(buildDistributables({ ...input, build: async () => { throw new Error('Injected packager failure'); } }), /Injected packager failure/);
-  await assert.rejects(buildDistributables({ ...input, build: async () => [] }), /exactly/);
+  await assert.rejects(buildDistributables({ ...input, build: async () => [] }), /only/);
+  await assert.rejects(buildDistributables({ ...input, build: async () => paths }), /only/);
+  await assert.rejects(buildDistributables({ ...input, build: async () => [paths[0]], zip: () => { throw new Error('Injected ZIP failure'); } }), /Injected ZIP failure/);
 });
 
 test('archive path audit rejects traversal, duplicates, foreign roots and forbidden data', () => {

@@ -24,7 +24,7 @@ export function assertArchivePaths(paths, root = `${productName}.app`) {
   }
 }
 
-export function zipEntries(data) {
+export function zipEntries(data, validate = assertArchivePaths) {
   if (data.length < 22 || data.length > 2 * 1024 ** 3) throw new Error('ZIP audit size bounds exceeded.');
   let end = data.length - 22;
   const limit = Math.max(0, data.length - 65557);
@@ -62,8 +62,44 @@ export function zipEntries(data) {
     cursor += entrySize;
   }
   if (cursor !== end) throw new Error('Unexpected ZIP directory data.');
-  assertArchivePaths(entries.map((entry) => entry.name));
+  validate(entries.map((entry) => entry.name));
   return entries;
+}
+
+export function auditElectronReference(output, manifest, inventory, command = run) {
+  const cache = join(output, 'work/home/Library/Caches/electron');
+  const name = `electron-v${manifest.versions.electron}-darwin-${manifest.arch}.zip`;
+  const candidates = readdirSync(cache).filter((directory) => /^[a-f0-9]{64}$/.test(directory))
+    .map((directory) => join(cache, directory, name)).filter((path) => {
+      try { return lstatSync(path).isFile(); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    });
+  if (candidates.length !== 1) throw new Error('Expected one public Electron reference ZIP in the generated download cache.');
+  const archive = candidates[0];
+  assertInside(cache, archive);
+  const entries = zipEntries(readFileSync(archive), (paths) => {
+    const appPaths = paths.filter((path) => path.startsWith('Electron.app/'));
+    assertArchivePaths(appPaths, 'Electron.app');
+    if (paths.some((path) => !path.startsWith('Electron.app/') && !['LICENSE', 'LICENSES.chromium.html', 'version'].includes(path))) {
+      throw new Error('Unexpected public Electron archive content.');
+    }
+  });
+  const allowed = new Set(entries.map((entry) => entry.name.replace(/\/$/, '')));
+  const sourcePath = (path) => `Electron.app/${path.replaceAll('Temivo Helper', 'Electron Helper').replace('Contents/MacOS/Temivo', 'Contents/MacOS/Electron')}`;
+  for (const path of Object.keys(inventory).filter((path) => path.startsWith('Contents/Frameworks'))) {
+    if (!allowed.has(sourcePath(path))) throw new Error('Native framework contains a file absent from the public Electron distribution.');
+  }
+  const checks = [
+    ['Contents/MacOS/Temivo', 'Electron.app/Contents/MacOS/Electron'],
+    ['Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework', 'Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework'],
+    ['Contents/Resources/LICENSE.electron.txt', 'LICENSE'],
+    ['Contents/Resources/LICENSES.chromium.html', 'LICENSES.chromium.html'],
+  ];
+  for (const [path, entry] of checks) {
+    if (!allowed.has(entry) || digest(command('/usr/bin/unzip', ['-p', archive, entry], { encoding: null, maxBuffer: 512 * 1024 ** 2 })) !== inventory[path]?.sha256) {
+      throw new Error('Electron executable, framework or supplied license differs from the public distribution.');
+    }
+  }
+  return { sha256: sha256(archive), bytes: lstatSync(archive).size, preserved: checks.map(([path]) => path) };
 }
 
 export function auditZipBeforeExtraction(path, inventory, command = run) {
@@ -222,6 +258,7 @@ export async function auditMacos(directory) {
   assertInside(output, app);
   const asar = await import('@electron/asar');
   const { inventory, summary } = auditBundle(app, manifest, asar);
+  const electronReference = auditElectronReference(output, manifest, inventory);
   const scratch = mkdtempSync(join(output, 'work/audit-'));
   const zipDirectory = join(scratch, 'zip');
   const mountpoint = join(scratch, 'dmg');
@@ -251,7 +288,7 @@ export async function auditMacos(directory) {
   }
   return {
     head: manifest.head, version: manifest.appVersion, arch, unsigned: true, launched: false,
-    versions: manifest.versions, bundle: summary,
+    versions: manifest.versions, electronReference, bundle: summary,
     artifacts: paths.map((path) => ({ path: relative(repository, path), bytes: lstatSync(path).size, sha256: sha256(path) })),
   };
 }

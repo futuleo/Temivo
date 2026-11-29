@@ -71,6 +71,9 @@ not the environment-loading builder CLI or the unreleased v27 schema. See the of
 [stable v26 macOS options](https://www.electron.build/v26/docs/mac/). The installed schema is
 checked by TypeScript and an isolated configuration test; the installed signing method is tested
 to return on `identity: null` before certificate/Keychain discovery.
+The builder API creates only the DMG. Its installed macOS ZIP target unconditionally creates an
+updater blockmap, so the ZIP is instead made with macOS `ditto`, without resource-fork/extended-
+attribute sidecars. No updater/blockmap target is invoked.
 
 Each run rebuilds main, preload and renderer in sequence into its own new `work/app/out`,
 using the production electron-vite config. It does not package old `apps/desktop/out` or collide
@@ -109,7 +112,9 @@ The native bundle retains Electron/Chromium and bundled React/React DOM licenses
 custom Temivo icon yet; the supplied Electron icon is retained honestly.
 
 The audit inspects `Info.plist`, executable permissions, main/framework architecture and the full
-native bundle without executing it. ZIP central/local entries, types, sizes, permissions and symlink
+native bundle without executing it. Native framework paths must come from the public Electron
+archive in this run's generated cache; the main executable, Electron framework and supplied
+Electron/Chromium licenses are checked byte-for-byte against it. ZIP central/local entries, types, sizes, permissions and symlink
 targets are checked **before extraction**, followed by a complete bundle comparison. DMG
 verification and a temporary **read-only, no-browse/no-auto-open** mount check the drag-install
 link and compare the mounted bundle. Temporary inspection directories are cleaned after detach;
