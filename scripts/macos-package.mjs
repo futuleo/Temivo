@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -205,7 +205,7 @@ export function assertArtifacts(paths, output, version, arch) {
 export async function packageMacos() {
   const arch = assertHost();
   const versions = dependencyMetadata();
-  for (const tool of tools) if (!lstatSync(tool).isFile()) throw new Error(`Required macOS tool is missing: ${tool}`);
+  for (const tool of tools) if (!statSync(tool).isFile()) throw new Error(`Required macOS tool is missing: ${tool}`);
   const head = sourceRevision();
   const metadata = packageMetadata(JSON.parse(run('git', ['show', `${head}:apps/desktop/package.json`], { cwd: repository })));
   mkdirSync(outputRoot, { recursive: true });
