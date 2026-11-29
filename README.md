@@ -107,7 +107,8 @@ after opening and restore a still-connected opener after dismissal.
 
 These snapshots use Vitest/V8 `5.0.5`: the component/recovery baseline is
 `bef35d0b34e23d0d11ff3cfd066ef9b3a8b7bc0f`, and safe session history starts from
-`85f73af63cafd80bd5a6b40719a615cb6f0dd245`. They include every production `src` TypeScript/TSX file,
+`85f73af63cafd80bd5a6b40719a615cb6f0dd245`. Faster spatial editing starts from reviewed
+`c795ec84e96bab4759e64f8c736d3768815db35e`. They include every production `src` TypeScript/TSX file,
 not just imported files; only tests and declarations are excluded. Coverage JSON/HTML reports
 are generated in each package's ignored `coverage/` directory. Fully covered files can be omitted
 by the console reporter but remain in `coverage-summary.json`.
@@ -120,27 +121,38 @@ by the console reporter but remain in `coverage-summary.json`.
 | Desktop baseline | 84.84% (1881/2217) | 81.07% (1414/1744) | 71.72% (449/626) | 89.35% (1620/1813) |
 | Desktop after component/recovery stage | 95.51% (2196/2299) | 91.02% (1603/1761) | 97.05% (626/645) | 97.49% (1792/1838) |
 | Desktop with safe history | 95.80% (2307/2408) | 91.81% (1728/1882) | 97.31% (653/671) | 97.65% (1877/1922) |
+| Desktop with faster spatial editing | 96.30% (2551/2649) | 92.66% (1933/2086) | 97.68% (718/735) | 98.00% (2060/2102) |
 
 Counts are covered/total. Combined Node/browser V8 remapping changes desktop instrumentation
 totals, so raw count deltas are not a like-for-like measure. The passing suite contains 118 core
-and 672 desktop tests, including 30 Storybook plays and 27 trusted browser tests; tooling tests
-run separately in `pnpm test`.
+and 707 desktop tests, including 36 Storybook plays and 41 trusted browser tests (77 component
+interactions). The 13 tooling tests bring `pnpm test` to 838 passing tests.
 
 Global floors are core **95/92/99/99** and desktop **95/90/96/97**
 (statements/branches/functions/lines). Focused gates in the desktop Vitest config prevent unrelated
 high-coverage modules masking recovery, workspace, editor, proposal or viewport regressions.
-Renderer recovery measures **98.64/93.26/100/100**, viewport **100/99.28/100/100**, and canvas
+Renderer recovery measures **98.64/93.26/100/100**, viewport **100/100/100/100**, and canvas
 interaction/settings controller **100/100/100/100**. Floors retain modest measured headroom for
 defensive branches rather than blanket-ignoring critical source or asserting artificial 100%.
 Core history measures **100/97.41/100/100** with a **100/97/100/100** per-file floor.
 The app shortcut adapter measures and requires **100/100/100/100**. Workspace history runs through
 the existing guarded controller, whose unchanged floor is **92/86/99/95** and measured coverage
-is **94.56/90/100/96.75**. SQLite-backed workspace history integration tests use isolated
+is **95.22/90.61/100/97.43**. SQLite-backed workspace history integration tests use isolated
 in-memory library and recovery stores; their mixed Node/React types are checked in the existing
 test-only Storybook configuration, without adding Node types to the renderer configuration.
 
+New session presentation/shortcut and card-drag helpers, plus the shared-draft inline editor,
+each measure and require **100/100/100/100**. Tests cover finite bounds, ID cleanup, shifted edge
+endpoints and fit (including overlapping cards), modifier/native shortcut routing, 4px threshold,
+final coordinates, cancel/lost capture/unmount/resize rollback, and keyboard movement/reset.
+Actual Workspace/Storybook plays cover whole-draft Apply, Undo/Redo, stale comparisons, typing
+behind late acknowledgments, failed save/recovery and quick additions with independent worlds.
+Trusted browser tests also check native textarea undo/text selection, remembered camera
+navigation, stationary overlays, and real focused controls at narrow/high-zoom geometry.
+NodeCanvas measures **98.27/93.70/98.38/99.13** with its unchanged **95/85/95/96** floor.
+
 There remain **21 statements, 34 branch outcomes, 0 functions and 2 lines** uncovered in core,
-and **101 statements, 154 branch outcomes, 18 functions and 45 lines** in desktop. Core gaps
+and **98 statements, 153 branch outcomes, 17 functions and 42 lines** in desktop. Core gaps
 include defensive generation/library validation paths; desktop gaps include workspace guards,
 UI fallback branches, some main-process error/lifecycle paths and the deliberately unlaunched
 `renderer/src/main.tsx` entry. Exact locations are retained in the JSON/HTML reports, including
@@ -281,13 +293,42 @@ can be hidden to give the board more room; hiding details keeps the editor and i
 
 Drag empty board space with a mouse or pen to pan. Scroll/trackpad deltas pan; Ctrl/Cmd + scroll
 zooms around the pointer. Focus the board for arrow-key panning, +/- zoom, F (or 0/Home) to fit,
-and Esc to cancel a pan. Floating controls show the current zoom, fit all visible content or bring
+and Esc to cancel a pan. **Tab** on the focused board adds a child to the selection; **Enter** adds
+a sibling (a selected root gets another root). **Shift+Tab** leaves the board. The contextual
+**+ Child / + Sibling** buttons offer the same actions without shortcuts. Additions use fresh
+identities, expand collapsed ancestors, select the new thought and open its draft for typing.
+These are ordinary core mutations, CAS saves and single session history actions. Native input,
+textarea and toolbar navigation/modifier shortcuts are not intercepted.
+
+Floating controls show the current zoom, fit all visible content or bring
 the selection into view. Tab-focusing a node control reveals that button, reducing zoom only if
 the button itself cannot fit. The board clips without native scrolling; only the scene moves,
 keeping its overlay controls stationary. Resizing preserves the view's center, and layout changes
-preserve the selected thought's screen position. Viewport state is local to the open world,
-resets when switching maps or leaving the world view, and never saves coordinates or changes node
-hierarchy/provenance. Node dragging and touch pinch are not supported.
+preserve the selected thought's screen position. Each map remembers its own camera across world,
+library and settings navigation **for this workspace session only**. Restarting/reloading the
+renderer resets presentation state; it is not durable layout storage.
+
+Double-click a card's text or choose **Edit text** for accessible inline editing. This uses the
+**same** workspace draft as Node details, not a separate text buffer. **Apply draft** applies
+every field in that shared draft in one history action, including any description/context edits
+made in the inspector. Untouched fields are preserved. Blur, hiding details, navigation,
+**Cancel editing** and **Esc** do not apply or discard typing; reopen Edit text or Node details.
+To discard edits, explicitly confirm **Reset draft…** in the inspector. Stale Apply opens the
+same saved/draft comparison, and a changed comparison is rejected rather than approving newer
+unreviewed content. Pending typing and late save/recovery acknowledgments retain their original
+recovery semantics.
+
+Drag the selected card's **Move** handle with a mouse or pen to reposition that card only.
+Dragging starts after 4 screen pixels; text selection, editing, links, collapse and empty-board
+panning are separate gestures. On the focused Move handle, arrows move by 16 canvas units,
+**Home** resets that card, and **Esc** cancels a pointer gesture. Pointer cancellation, lost
+capture and unmount roll back uncommitted drag previews. Connections and Fit map use the shifted
+geometry, including overlapping cards. Offsets are bounded to 100,000 canvas units per axis.
+Camera/card positions never reparent nodes, alter provenance, save a MapLibrary/CAS revision
+or enter domain Undo/Redo. Positions are per-map/node, **session-only**, and reset on renderer
+restart; deleted IDs are cleaned up and freshly restored identities start with automatic layout.
+Touch pinch is not supported. The inspector remains mounted while hidden; draft badges,
+proposal review and recovery/error notices stay outside the bounded board.
 
 Use the inspector to edit a node's text, description,
 AI instructions, detail and relative depth. **Apply changes** commits a form draft to the local

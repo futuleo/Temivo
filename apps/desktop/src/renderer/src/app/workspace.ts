@@ -10,9 +10,9 @@ import type {
   IdentityRemapping, MapHistory, NavigationPath, PendingGenerationConflicts,
 } from '@temivo/core';
 import {
-  createNodeDraft, draftEdit, isDraftDirty, nodeFields, nodeFingerprint, parentChoices, visibleDepth,
+  boundedCamera, boundedOffset, createNodeDraft, draftEdit, isDraftDirty, nodeFields, nodeFingerprint, parentChoices, pruneCanvasPresentations, visibleDepth,
 } from '../entities/map';
-import type { NodeDraft, NodeFields } from '../entities/map';
+import type { CanvasCamera, CanvasPresentation, NodeDraft, NodeFields, Point } from '../entities/map';
 import type { LibrarySnapshot, RecoveryEntry } from '../../../shared/desktop-api';
 import { DraftRecovery } from './draft-recovery';
 import type { RecoveryConflict, RecoveryPorts, RecoveryState } from './draft-recovery';
@@ -64,6 +64,7 @@ export interface WorkspaceState {
   readonly undoLabel: string | null;
   readonly redoLabel: string | null;
   readonly historyNotice: string | null;
+  readonly canvasPresentations: ReadonlyMap<string, CanvasPresentation>;
 }
 
 function draftKey(mapId: string, nodeId: string): string {
@@ -101,7 +102,7 @@ export class Workspace {
     collectionId: null, query: '', path: null, selectedNodes: new Map(), expandedNodes: new Map(),
     expandedWorlds: [], drafts: new Map(), retainedDraftKeys: new Set(), proposals: new Map(), generation: null, generationStatus: null,
     recovery: { status: 'loading', error: null, conflicts: [], retained: [] },
-    undoLabel: null, redoLabel: null, historyNotice: null,
+    undoLabel: null, redoLabel: null, historyNotice: null, canvasPresentations: new Map(),
   };
   private readonly listeners = new Set<() => void>();
   private loadTask: Promise<void> | null = null;
@@ -196,6 +197,7 @@ export class Workspace {
       }
       this.update({
         library: snapshot.library, retainedDraftKeys, revision: snapshot.revision, loading: false,
+        canvasPresentations: pruneCanvasPresentations(this.state.canvasPresentations, snapshot.library),
         generationStatus: snapshot.library.documents.some((document) => document.activeGeneration !== null)
           ? 'A previous generation did not finish in this session. Saved maps are unchanged; generate again when ready.'
           : null,
@@ -230,6 +232,7 @@ export class Workspace {
     this.update({
       ...patch,
       library, path, dirty: true, drafts, retainedDraftKeys, error: null,
+      canvasPresentations: pruneCanvasPresentations(this.state.canvasPresentations, library),
       undoLabel: this.history?.undo.at(-1)?.label ?? null,
       redoLabel: this.history?.redo.at(-1)?.label ?? null,
       proposals: patch.proposals ?? new Map([...this.state.proposals].filter(([mapId]) => library.documents.some((document) => document.map.id === mapId))),
@@ -448,6 +451,39 @@ export class Workspace {
     if (entry) this.update({ drafts: new Map(this.state.drafts).set(key, { ...entry, draft: { ...entry.draft, fields } }) });
   }
 
+  rememberCamera(mapId: string, camera: CanvasCamera): void {
+    if (!this.state.library?.documents.some((item) => item.map.id === mapId)) return;
+    const previous = this.state.canvasPresentations.get(mapId);
+    this.update({ canvasPresentations: new Map(this.state.canvasPresentations).set(mapId, {
+      camera: boundedCamera(camera), offsets: previous?.offsets ?? new Map(),
+    }) }, false);
+  }
+
+  moveCanvasNode(mapId: string, nodeId: string, offset: Point): void {
+    if (!this.state.library?.documents.find((item) => item.map.id === mapId)?.map.nodes.some((node) => node.id === nodeId)) {
+      this.update({ error: 'This node is no longer available. Its presentation position was not changed.' });
+      return;
+    }
+    const previous = this.state.canvasPresentations.get(mapId);
+    const offsets = new Map(previous?.offsets);
+    const next = boundedOffset(offset);
+    if (next.x === 0 && next.y === 0) offsets.delete(nodeId);
+    else offsets.set(nodeId, next);
+    this.update({ canvasPresentations: new Map(this.state.canvasPresentations).set(mapId, {
+      camera: previous?.camera ?? null, offsets,
+    }) }, false);
+  }
+
+  applyReviewedDraft(mapId: string, nodeId: string, reviewed: NodeDraft, fingerprint: string): boolean {
+    const document = this.state.library?.documents.find((item) => item.map.id === mapId);
+    if (this.getDraft(mapId, nodeId) !== reviewed ||
+      !document?.map.nodes.some((item) => item.id === nodeId) || nodeFingerprint(document, nodeId) !== fingerprint) {
+      this.update({ error: 'The draft comparison changed. Review the latest fields before confirming. Your typing has been kept.' });
+      return false;
+    }
+    return this.applyDraft(mapId, nodeId, true);
+  }
+
   resetDraft(mapId: string, nodeId: string): void {
     if (this.appliedDrafts.has(draftKey(mapId, nodeId))) {
       this.update({ error: 'Save the applied changes before resetting their recovery draft.' });
@@ -553,9 +589,22 @@ export class Workspace {
   setMembership(collectionId: string, mapId: string, member: boolean): void {
     this.change(member ? 'Add collection membership' : 'Remove collection membership', (library) => member ? addCollectionMember(library, collectionId, mapId) : removeCollectionMember(library, collectionId, mapId));
   }
-  addNode(mapId: string, parentId: string | null, text: string): void {
-    const id = this.ports.newId();
-    if (this.change('Add node', (library) => addNode(library, mapId, { id, parentId, text }))) this.selectNode(id);
+  addNode(mapId: string, parentId: string | null, text: string): string | null {
+    let id = '';
+    if (!this.change('Add node', (library) => {
+      id = this.ports.newId();
+      return addNode(library, mapId, { id, parentId, text });
+    })) return null;
+    this.selectNode(id);
+    return id;
+  }
+  quickAddNode(mapId: string, nodeId: string, relation: 'child' | 'sibling'): string | null {
+    const node = this.state.library?.documents.find((item) => item.map.id === mapId)?.map.nodes.find((item) => item.id === nodeId);
+    if (!node || this.currentDocument()?.map.id !== mapId) {
+      this.update({ error: 'Select an available node in this world before adding a thought.' });
+      return null;
+    }
+    return this.addNode(mapId, relation === 'child' ? nodeId : node.parentId, '');
   }
   reparent(mapId: string, nodeId: string, parentId: string | null): void {
     if (this.change('Move subtree', (library) => reparentNode(library, mapId, nodeId, parentId))) this.selectNode(nodeId);

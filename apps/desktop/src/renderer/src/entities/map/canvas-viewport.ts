@@ -158,7 +158,7 @@ export function wheelViewport(state: CanvasViewState, wheel: WheelInput, anchor:
 }
 
 export type CanvasViewAction =
-  | { type: 'sync'; layout: CanvasLayout; anchorId: string | null }
+  | { type: 'sync'; layout: CanvasLayout; anchorId: string | null; keepCamera?: boolean }
   | { type: 'resize'; size: ViewSize }
   | { type: 'zoom'; factor: number; anchor?: Point }
   | { type: 'pan'; delta: Point }
@@ -212,12 +212,12 @@ export function canvasViewReducer(state: CanvasViewState, action: CanvasViewActi
       const previous = state.anchorId === null ? undefined : state.layout.byId.get(state.anchorId);
       const next = action.anchorId === null ? undefined : action.layout.byId.get(action.anchorId);
       let viewport = state.viewport;
-      if (previous && next && state.anchorId === action.anchorId) {
+      if (!action.keepCamera && previous && next && state.anchorId === action.anchorId) {
         viewport = panViewport(viewport, {
           x: (previous.x - next.x) * viewport.scale,
           y: (previous.y - next.y) * viewport.scale,
         });
-      } else if (next) viewport = revealRectangle(viewport, state.size, next);
+      } else if (!action.keepCamera && next) viewport = revealRectangle(viewport, state.size, next);
       const geometryChanged = state.layout.nodes.length !== action.layout.nodes.length
         || state.layout.nodes.some((node, index) => {
           const current = action.layout.nodes[index];

@@ -36,8 +36,10 @@ vi.mock('react', async (original) => {
     ...actual,
     useId: () => 'focus-fixture',
     useMemo: (create: () => unknown) => create(),
+    useCallback: (callback: unknown) => callback,
     useRef: () => ({ current: hooks.board }),
     useReducer: () => [hooks.view, hooks.dispatch],
+    useState: (initial: unknown) => [typeof initial === 'function' ? initial() : initial, vi.fn()],
     useLayoutEffect: () => undefined,
     useEffect: (effect: () => void | (() => void)) => { hooks.effects.push(effect); },
   };

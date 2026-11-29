@@ -23,7 +23,7 @@ export const browserCommands = {
     if (!denied) throw new Error('The browser network guard was not installed.');
     return denied;
   }),
-  dragBoard: defineBrowserCommand(async ({ page, iframe }, delta: { x: number; y: number }, cancel: boolean) => {
+  dragBoard: defineBrowserCommand(async ({ page, iframe }, delta: { x: number; y: number }, cancel: boolean, hold = false) => {
     const board = iframe.getByRole('region', { name: /^Mind map canvas:/ });
     const bounds = await board.boundingBox();
     if (!bounds) throw new Error('The mounted canvas has no painted bounds.');
@@ -33,7 +33,7 @@ export const browserCommands = {
     await page.mouse.down();
     await page.mouse.move(x + delta.x, y + delta.y, { steps: 5 });
     if (cancel) await page.keyboard.press('Escape');
-    await page.mouse.up();
+    if (!hold) await page.mouse.up();
   }),
   wheelBoard: defineBrowserCommand(async ({ page, iframe }, delta: { x: number; y: number }, zoom: boolean) => {
     const bounds = await iframe.getByRole('region', { name: /^Mind map canvas:/ }).boundingBox();
@@ -42,5 +42,39 @@ export const browserCommands = {
     if (zoom) await page.keyboard.down('Control');
     try { await page.mouse.wheel(delta.x, delta.y); }
     finally { if (zoom) await page.keyboard.up('Control'); }
+  }),
+  dragNode: defineBrowserCommand(async ({ page, iframe }, delta: { x: number; y: number }, mode: 'finish' | 'escape' | 'cancel' | 'lost' | 'hold') => {
+    const handle = iframe.getByRole('button', { name: 'Move selected node' });
+    const bounds = await handle.boundingBox();
+    if (!bounds) throw new Error('The selected card move handle is not painted.');
+    await handle.evaluate((element) => {
+      element.addEventListener('pointerdown', (event: { type: string }) => {
+        if ('pointerId' in event) element.setAttribute('data-fixture-pointer', String(event.pointerId));
+      }, { once: true });
+    });
+    const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + delta.x, y + delta.y, { steps: 5 });
+    if (mode === 'escape') await page.keyboard.press('Escape');
+    if (mode === 'cancel' || mode === 'lost') await handle.evaluate((element, action) => {
+      const id = Number(element.getAttribute('data-fixture-pointer'));
+      const view = element.ownerDocument.defaultView;
+      if (!view) throw new Error('The card has no browser window.');
+      if (action === 'lost') element.releasePointerCapture(id);
+      else element.dispatchEvent(new view.PointerEvent('pointercancel', { pointerId: id, bubbles: true }));
+    }, mode);
+    if (mode !== 'hold') await page.mouse.up();
+  }),
+  releasePointer: defineBrowserCommand(async ({ page }) => { await page.mouse.up(); }),
+  selectCardText: defineBrowserCommand(async ({ page, iframe }) => {
+    const text = iframe.locator('[data-canvas-node="root"] .node-content strong');
+    const bounds = await text.boundingBox();
+    if (!bounds) throw new Error('The root card text is not painted.');
+    const x = bounds.x + 2, y = bounds.y + bounds.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + Math.min(70, bounds.width - 4), y, { steps: 5 });
+    await page.mouse.up();
   }),
 };

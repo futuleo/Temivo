@@ -48,7 +48,7 @@ export function connectionPath(parent: Rectangle, child: Rectangle, side: 'left'
   const endX = child.x + (direction === 1 ? 0 : child.width);
   const startY = parent.y + parent.height / 2;
   const endY = child.y + child.height / 2;
-  const bend = Math.abs(endX - startX) * 0.55;
+  const bend = Math.max(0, (endX - startX) * direction) * 0.55;
   return `M ${startX} ${startY} C ${startX + direction * bend} ${startY}, ${endX - direction * bend} ${endY}, ${endX} ${endY}`;
 }
 

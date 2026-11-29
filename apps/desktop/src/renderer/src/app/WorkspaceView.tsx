@@ -1,7 +1,7 @@
-import { useEffect, useId, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
-import { nodeFingerprint, parentChoices } from '../entities/map';
-import type { NodeDraft } from '../entities/map';
+import { nodeFields, nodeFingerprint, parentChoices } from '../entities/map';
+import type { CanvasCamera, NodeDraft, Point } from '../entities/map';
 import type { ProviderSettingsProps } from '../features/provider-settings';
 import { LibraryPage } from '../pages/library';
 import { WorldPage } from '../pages/world';
@@ -44,6 +44,16 @@ export function WorkspaceView({
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationId = useId();
   const historyHelpId = useId();
+  const document = workspace.currentDocument();
+  const mapId = document?.map.id;
+  const canvasActions = useMemo(() => {
+    const id = state.path?.steps.at(-1)?.mapId;
+    return id ? {
+      onCameraChange: (camera: CanvasCamera) => workspace.rememberCamera(id, camera),
+      onOffsetChange: (nodeId: string, offset: Point) => workspace.moveCanvasNode(id, nodeId, offset),
+      onQuickAdd: (nodeId: string, relation: 'child' | 'sibling') => workspace.quickAddNode(id, nodeId, relation),
+    } : {};
+  }, [workspace, state.path]);
   const drafts = [...state.drafts.values()].filter((entry) => isRecoverableDraft(entry, state));
   useEffect(() => {
     void workspace.initialize();
@@ -70,10 +80,9 @@ export function WorkspaceView({
   }
 
   const disabled = state.saving || state.loading || state.storageConflict;
-  const document = workspace.currentDocument();
-  const mapId = document?.map.id;
   const nodeId = mapId ? state.selectedNodes.get(mapId) : undefined;
   const node = document?.map.nodes.find((item) => item.id === nodeId);
+  const currentFields = document && node ? nodeFields(document, node.id) : undefined;
   const draft = mapId && nodeId ? workspace.getDraft(mapId, nodeId) : undefined;
   const draftStale = !!(document && node && draft && draft.base !== nodeFingerprint(document, node.id));
   const proposal = mapId ? state.proposals.get(mapId) : undefined;
@@ -159,6 +168,10 @@ export function WorkspaceView({
           onToggleWorld={(id) => workspace.toggleWorld(id)} onOpenWorld={(id, via) => workspace.openWorld(id, via)} />}
         {state.page === 'settings' && <SettingsPage {...settings} />}
         {state.page === 'world' && document && state.path && <WorldPage key={document.map.id} library={library} document={document} path={state.path} selectedNodeId={node?.id ?? null} expandedNodeIds={state.expandedNodes.get(document.map.id) ?? []} disabled={disabled}
+          canvas={{
+            ...canvasActions,
+            presentation: state.canvasPresentations.get(document.map.id),
+          }}
           onSelect={(id) => workspace.selectNode(id)} onToggle={(id) => workspace.toggleNode(id)} onOpenWorld={(id) => workspace.followWorld(id)}
           onBreadcrumb={(index) => workspace.breadcrumb(index)} onBack={() => workspace.back()} onLibrary={() => workspace.showLibrary()}
           onAddRoot={() => name('Add a root node', 'Node text', 'Add node', (text) => workspace.addNode(document.map.id, null, text))}
@@ -170,7 +183,7 @@ export function WorkspaceView({
                 : settings.saving || settings.loading ? 'Wait for provider settings to finish loading or saving before generating.' : null,
             onChange: (fields) => workspace.changeDraft(document.map.id, node.id, fields),
             onApply: () => {
-              if (draftStale) confirm('Apply your draft over changed fields?', <><p>Your draft will replace the current saved text, description and generation context for this node. Its current parent is kept.</p><div className="comparison"><div><span className="eyebrow">CURRENT FIELDS</span><p>{node.text || 'Untitled node'}</p><p>{document.nodeMetadata.find((item) => item.nodeId === node.id)?.description}</p><p>{document.nodeMetadata.find((item) => item.nodeId === node.id)?.context.instructions}</p></div><div><span className="eyebrow">YOUR DRAFT</span><p>{draft.fields.text || 'Untitled node'}</p><p>{draft.fields.description}</p><p>{draft.fields.instructions}</p><p>Depth {draft.fields.depth} · {draft.fields.detail}</p></div></div></>, 'Apply my draft', () => { workspace.applyDraft(document.map.id, node.id, true); });
+              if (draftStale) confirm('Apply your draft over changed fields?', <><p>Your draft will replace the current saved text, description and generation context for this node. Its current parent is kept.</p><div className="comparison"><div><span className="eyebrow">CURRENT FIELDS</span><p>{node.text || 'Untitled node'}</p><p>{currentFields?.description}</p><p>{currentFields?.instructions}</p><p>Depth {currentFields?.depth} · {currentFields?.detail}</p></div><div><span className="eyebrow">YOUR DRAFT</span><p>{draft.fields.text || 'Untitled node'}</p><p>{draft.fields.description}</p><p>{draft.fields.instructions}</p><p>Depth {draft.fields.depth} · {draft.fields.detail}</p></div></div></>, 'Apply my draft', () => { workspace.applyReviewedDraft(document.map.id, node.id, draft, nodeFingerprint(document, node.id)); });
               else workspace.applyDraft(document.map.id, node.id);
             },
             onReset: () => confirm('Reset this node draft?', <p>Your unapplied edits will be replaced with this node's current saved fields.</p>, 'Reset draft', () => workspace.resetDraft(document.map.id, node.id)),

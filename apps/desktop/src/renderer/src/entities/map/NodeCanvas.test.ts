@@ -55,7 +55,7 @@ describe('actual canvas and card presentation without a DOM/application', () => 
     expect(html).toContain('Fit map');
     expect(html).toContain('Focus selected');
     expect(html).toContain('arrows pan');
-    expect(html).toContain('Touch pinch and node dragging are not supported');
+    expect(html).toContain('Touch pinch is not supported');
   });
 
   it('keeps saved descendants hidden until expansion while rendering their actual toggle/link callbacks', () => {

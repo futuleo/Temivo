@@ -45,6 +45,120 @@ async function setup(overrides: Partial<WorkspacePorts> = {}, initial = fixture(
 }
 
 describe('renderer workspace with isolated injected ports', () => {
+  it('quick-adds child and sibling with fresh IDs, selected-node ancestor expansion, normal save/history and independent worlds', async () => {
+    const { workspace, ports } = await setup();
+    workspace.toggleNode('root');
+    const childId = workspace.quickAddNode('one', 'manual', 'child')!;
+    await workspace.save();
+    expect(childId).toBe('new-1');
+    expect(workspace.currentDocument()?.map.nodes.find((node) => node.id === childId)).toMatchObject({ parentId: 'manual', text: '' });
+    expect(projectNodes(workspace.currentDocument()!, workspace.getSnapshot().expandedNodes.get('one')!).some((row) => row.node.id === childId)).toBe(true);
+    expect(workspace.getSnapshot().selectedNodes.get('one')).toBe(childId);
+    const siblingId = workspace.quickAddNode('one', childId, 'sibling')!;
+    await workspace.save();
+    expect(siblingId).toBe('new-2');
+    expect(workspace.currentDocument()?.map.nodes.find((node) => node.id === siblingId)?.parentId).toBe('manual');
+    expect(workspace.getSnapshot().undoLabel).toBe('Add node');
+    expect(workspace.getSnapshot().library?.documents[1]).toEqual(fixture().documents[1]);
+    workspace.undo();
+    await workspace.save();
+    expect(workspace.currentDocument()?.map.nodes.some((node) => node.id === siblingId)).toBe(false);
+    workspace.redo();
+    await workspace.save();
+    expect(workspace.currentDocument()?.map.nodes.at(-1)?.id).not.toBe(siblingId);
+    expect(workspace.getSnapshot().library?.documents[1]?.map).toEqual(fixture().documents[1]?.map);
+    expect(workspace.getSnapshot().library?.documents[1]?.nodeMetadata).toEqual(fixture().documents[1]?.nodeMetadata);
+    expect(workspace.getSnapshot().library?.links).toEqual(fixture().links);
+    workspace.openWorld('two');
+    expect(workspace.quickAddNode('one', 'root', 'child')).toBeNull();
+    workspace.openWorld('one');
+    expect(workspace.quickAddNode('one', 'missing', 'child')).toBeNull();
+    expect(workspace.getSnapshot().error).toContain('available node');
+    const rootId = workspace.quickAddNode('one', 'root', 'sibling')!;
+    await workspace.save();
+    expect(workspace.currentDocument()?.map.nodes.find((node) => node.id === rootId)?.parentId).toBeNull();
+    expect(ports.save).toHaveBeenCalled();
+  });
+
+  it('reports quick-add save/ID failures explicitly and retains existing draft intent', async () => {
+    const gate = deferred<{ library: MapLibrary; revision: number }>();
+    const { workspace } = await setup({ save: () => gate.promise });
+    workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'Keep me' });
+    const draft = workspace.getDraft('one', 'root');
+    workspace.renameMap('one', 'Waiting');
+    expect(workspace.quickAddNode('one', 'root', 'child')).toBeNull();
+    expect(workspace.getSnapshot().error).toContain('current save');
+    gate.resolve({ library: workspace.getSnapshot().library!, revision: 1 });
+    await workspace.save();
+    expect(workspace.getDraft('one', 'root')).toBe(draft);
+    const failed = await setup({ newId: () => { throw new Error('ID fixture failure'); } });
+    expect(failed.workspace.quickAddNode('one', 'root', 'child')).toBeNull();
+    expect(failed.workspace.getSnapshot().error).toBe('ID fixture failure');
+    await workspace.flushDraftRecovery();
+  });
+
+  it('keeps camera/offsets across map navigation without saving, revision changes, generation or history', async () => {
+    const { workspace, ports } = await setup();
+    const before = workspace.getSnapshot().library;
+    workspace.rememberCamera('one', { viewport: { x: 25, y: -30, scale: 1.4 }, size: { width: 350, height: 450 } });
+    workspace.moveCanvasNode('one', 'manual', { x: 75, y: 90 });
+    workspace.moveCanvasNode('one', 'root', { x: 0, y: 0 });
+    workspace.followWorld('manual');
+    workspace.rememberCamera('two', { viewport: { x: -25, y: 70, scale: 0.5 }, size: { width: 500, height: 600 } });
+    workspace.moveCanvasNode('two', 'root', { x: -40, y: 20 });
+    workspace.back();
+    expect(workspace.getSnapshot().canvasPresentations.get('one')?.camera?.viewport).toEqual({ x: 25, y: -30, scale: 1.4 });
+    expect(workspace.getSnapshot().canvasPresentations.get('one')?.offsets.size).toBe(1);
+    workspace.showSettings();
+    workspace.openWorld('one');
+    expect(workspace.getSnapshot().canvasPresentations.get('one')?.offsets.get('manual')).toEqual({ x: 75, y: 90 });
+    expect(workspace.getSnapshot().library).toBe(before);
+    expect(workspace.getSnapshot()).toMatchObject({ revision: 0, undoLabel: null, redoLabel: null, dirty: false });
+    expect(ports.save).not.toHaveBeenCalled();
+    expect(ports.generate).not.toHaveBeenCalled();
+    workspace.moveCanvasNode('one', 'missing', { x: 1, y: 1 });
+    expect(workspace.getSnapshot().error).toContain('no longer available');
+    workspace.rememberCamera('missing', { viewport: { x: 0, y: 0, scale: 1 }, size: { width: 1, height: 1 } });
+    expect(workspace.getSnapshot().canvasPresentations.has('missing')).toBe(false);
+    workspace.moveCanvasNode('one', 'manual', { x: 0, y: 0 });
+    expect(workspace.getSnapshot().canvasPresentations.get('one')!.offsets.has('manual')).toBe(false);
+    workspace.moveCanvasNode('one', 'manual', { x: 200, y: 200 });
+    workspace.deleteNode('one', 'manual');
+    await workspace.save();
+    expect(workspace.getSnapshot().canvasPresentations.get('one')!.offsets.has('manual')).toBe(false);
+    workspace.undo();
+    await workspace.save();
+    const restored = workspace.currentDocument()!.map.nodes.find((node) => node.text === 'My work')!;
+    expect(restored.id).not.toBe('manual');
+    expect(workspace.getSnapshot().canvasPresentations.get('one')!.offsets.has(restored.id)).toBe(false);
+    workspace.deleteMap('two');
+    await workspace.save();
+    expect(workspace.getSnapshot().canvasPresentations.has('two')).toBe(false);
+    const fresh = await setup();
+    expect(fresh.workspace.getSnapshot().canvasPresentations.size).toBe(0);
+  });
+
+  it('rejects stale inline/inspector comparisons after typing or newer saved content without losing original fields', async () => {
+    const { workspace } = await setup();
+    workspace.changeDraft('one', 'root', { ...workspace.getDraft('one', 'root')!.fields, text: 'First intent' });
+    const reviewed = workspace.getDraft('one', 'root')!;
+    const fingerprint = nodeFingerprint(workspace.currentDocument()!, 'root');
+    workspace.changeDraft('one', 'root', { ...reviewed.fields, text: 'Newest typing' });
+    expect(workspace.applyReviewedDraft('one', 'root', reviewed, fingerprint)).toBe(false);
+    expect(workspace.getDraft('one', 'root')?.fields.text).toBe('Newest typing');
+    expect(workspace.applyReviewedDraft('one', 'root', workspace.getDraft('one', 'root')!, 'obsolete')).toBe(false);
+    expect(workspace.applyReviewedDraft('missing', 'root', reviewed, fingerprint)).toBe(false);
+    expect(workspace.applyReviewedDraft('one', 'missing', reviewed, fingerprint)).toBe(false);
+    expect(workspace.applyReviewedDraft('one', 'root', workspace.getDraft('one', 'root')!, fingerprint)).toBe(true);
+    await workspace.save();
+    expect(workspace.currentDocument()?.map.nodes[0]?.text).toBe('Newest typing');
+    expect(workspace.getSnapshot().undoLabel).toBe('Apply node fields');
+    workspace.undo();
+    await workspace.save();
+    expect(workspace.currentDocument()?.map.nodes[0]?.text).toBe('First world');
+    await workspace.flushDraftRecovery();
+  });
+
   it('reports failures before a library exists, does not apply missing drafts, and recovers through explicit initialization', async () => {
     const load = vi.fn<WorkspacePorts['load']>().mockRejectedValueOnce(null)
       .mockResolvedValue({ library: fixture(), revision: 0 });

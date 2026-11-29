@@ -4,8 +4,11 @@ declare module 'vitest/browser' {
   interface BrowserCommands {
     guardNetwork: () => Promise<void>;
     networkViolations: () => Promise<string[]>;
-    dragBoard: (delta: { x: number; y: number }, cancel: boolean) => Promise<void>;
+    dragBoard: (delta: { x: number; y: number }, cancel: boolean, hold?: boolean) => Promise<void>;
     wheelBoard: (delta: { x: number; y: number }, zoom: boolean) => Promise<void>;
+    dragNode: (delta: { x: number; y: number }, mode: 'finish' | 'escape' | 'cancel' | 'lost' | 'hold') => Promise<void>;
+    releasePointer: () => Promise<void>;
+    selectCardText: () => Promise<void>;
   }
 }
 

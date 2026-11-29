@@ -4,6 +4,8 @@ import { isDraftDirty, parentChoices } from '../../entities/map';
 import type { NodeDraft, NodeFields } from '../../entities/map';
 import { Notice } from '../../shared/ui';
 
+export { NodeInlineEditor } from './NodeInlineEditor';
+
 export interface NodeEditorProps {
   document: MapDocument;
   node: MindMapNode;
