@@ -97,6 +97,7 @@ Outputs are preserved locally in the printed ignored directory:
 | `mac-arm64/Temivo.app` or `mac/Temivo.app` | Unpacked Apple Silicon or Intel bundle for independent read-only inspection. |
 | `build-manifest.json` | Exact source SHA, numeric app version, host architecture, installed tooling versions and fresh compiled-file hashes. |
 | `audit.json` | Actual DMG/ZIP sizes **in bytes**, SHA-256 checksums, bundle/ASAR inventory hashes, native architecture and audit results. |
+| `builder-debug.yml` | Builder's generated file-pattern diagnostic, outside the distributables; not a loaded signing/configuration file. |
 | `work/` | This run's generated compiled staging app and public download caches; not included in either artifact. |
 
 The CLI prints actual paths, sizes, hashes, version and architecture rather than a fixed size estimate.

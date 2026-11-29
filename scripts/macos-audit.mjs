@@ -254,7 +254,7 @@ export async function auditMacos(directory) {
   const paths = ['dmg', 'zip'].map((ext) => join(output, `Temivo-${manifest.appVersion}-${arch}-unsigned.${ext}`));
   assertArtifacts(paths, output, manifest.appVersion, arch);
   const appDirectory = arch === 'arm64' ? 'mac-arm64' : 'mac';
-  const allowedOutputs = new Set(['work', 'build-manifest.json', 'audit.json', appDirectory, ...paths.map((path) => basename(path))]);
+  const allowedOutputs = new Set(['work', 'build-manifest.json', 'audit.json', 'builder-debug.yml', appDirectory, ...paths.map((path) => basename(path))]);
   if (readdirSync(output).some((path) => !allowedOutputs.has(path))) throw new Error('Unexpected packaging output, updater metadata or signing configuration.');
   const app = join(output, appDirectory, `${productName}.app`);
   assertInside(output, app);
