@@ -13,7 +13,7 @@ import { Arch, MacPackager, Packager, Platform } from 'electron-builder';
 import { appId, macosBuilderConfig } from './macos-builder.config.mjs';
 import { assertArchivePaths, assertBundlePath, auditAsar, auditBundle, auditZipBeforeExtraction, bundleInventory, validateManifest, zipEntries } from './macos-audit.mjs';
 import { assertArtifacts, assertHost, assertInside, buildInventory, dependencyMetadata, packageMetadata, packagingEnvironment, repository, run } from './macos-package.mjs';
-import { buildDistributables } from './macos-package-worker.mjs';
+import { buildDistributables, compileDesktop } from './macos-package-worker.mjs';
 
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const metadata = packageMetadata({ version: '0.0.0', main: './out/main/index.js' });
@@ -303,15 +303,40 @@ test('installed electron-vite/Vite resolves all production targets without .env 
   const require = createRequire(join(repository, 'apps/desktop/package.json'));
   const electronVite = await import(pathToFileURL(require.resolve('electron-vite')).href);
   const vite = await import(pathToFileURL(require.resolve('vite')).href);
-  const config = await electronVite.resolveConfig({
-    root: join(repository, 'apps/desktop'),
-    configFile: join(repository, 'apps/desktop/electron.vite.config.ts'),
-  }, 'build', 'production');
-  for (const target of ['main', 'preload', 'renderer']) {
-    const resolved = await vite.resolveConfig(config.config[target], 'build', 'production');
-    assert.equal(resolved.envDir, false);
-    assert.deepEqual(resolved.envPrefix, []);
+  const previous = process.cwd();
+  try {
+    process.chdir(join(repository, 'apps/desktop'));
+    const config = await electronVite.resolveConfig({
+      root: join(repository, 'apps/desktop'),
+      configFile: join(repository, 'apps/desktop/electron.vite.config.ts'),
+    }, 'build', 'production');
+    for (const target of ['main', 'preload', 'renderer']) {
+      const resolved = await vite.resolveConfig(config.config[target], 'build', 'production');
+      assert.equal(resolved.envDir, false);
+      assert.deepEqual(resolved.envPrefix, []);
+      if (target === 'renderer') assert.equal(resolved.root, join(repository, 'apps/desktop/src/renderer'));
+    }
+  } finally {
+    process.chdir(previous);
   }
+});
+
+test('real production compilation uses renderer cwd and a new stage, never stale desktop out', async (t) => {
+  const stage = temporary(t);
+  const require = createRequire(join(repository, 'apps/desktop/package.json'));
+  const { build } = await import(pathToFileURL(require.resolve('electron-vite')).href);
+  const previous = process.cwd();
+  const inventory = await compileDesktop(build, stage);
+  assert.equal(process.cwd(), previous);
+  assert.equal(Object.keys(inventory).length, 5);
+  assert.ok(inventory['out/main/index.js']);
+  assert.ok(inventory['out/preload/index.js']);
+  assert.ok(inventory['out/renderer/index.html']);
+  const missing = temporary(t);
+  await assert.rejects(compileDesktop(async () => {}, missing));
+  assert.equal(process.cwd(), previous);
+  await assert.rejects(compileDesktop(async () => { throw new Error('Injected build failure'); }, missing), /Injected build failure/);
+  assert.equal(process.cwd(), previous);
 });
 
 function zipFixture(entries) {

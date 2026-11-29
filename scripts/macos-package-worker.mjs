@@ -12,6 +12,22 @@ export async function buildDistributables({ build, targets, output, stage, metad
   return assertArtifacts(paths, output, metadata.version, arch);
 }
 
+export async function compileDesktop(compile, stage) {
+  const previous = process.cwd();
+  try {
+    // The renderer preset's relative root resolves against cwd, even with an inline root.
+    process.chdir(join(repository, 'apps/desktop'));
+    await compile({
+      root: join(repository, 'apps/desktop'),
+      configFile: join(repository, 'apps/desktop/electron.vite.config.ts'),
+      build: { outDir: join(stage, 'out'), sourcemap: false, emptyOutDir: true },
+    });
+    return buildInventory(stage);
+  } finally {
+    process.chdir(previous);
+  }
+}
+
 export async function worker(output) {
   assertInside(outputRoot, output);
   const arch = assertHost();
@@ -22,12 +38,7 @@ export async function worker(output) {
   const desktopRequire = createRequire(join(repository, 'apps/desktop/package.json'));
   const { build: compile } = await import(pathToFileURL(desktopRequire.resolve('electron-vite')).href);
   // Fresh output in this run's stage, never a pre-existing apps/desktop/out.
-  await compile({
-    root: join(repository, 'apps/desktop'),
-    configFile: join(repository, 'apps/desktop/electron.vite.config.ts'),
-    build: { outDir: join(stage, 'out'), sourcemap: false, emptyOutDir: true },
-  });
-  buildInventory(stage);
+  await compileDesktop(compile, stage);
   mkdirSync(join(output, 'work/tmp'), { recursive: true });
   const { build, Platform, Arch } = await import('electron-builder');
   const targets = Platform.MAC.createTarget(['dmg', 'zip'], arch === 'arm64' ? Arch.arm64 : Arch.x64);
