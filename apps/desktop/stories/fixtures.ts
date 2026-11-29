@@ -27,31 +27,34 @@ export function libraryFixture(): MapLibrary {
   return linkMaps(library, { sourceMapId: 'one', sourceNodeId: 'branch', targetMapId: 'two' });
 }
 
-function forbidden(operation: string): never {
+const violationScopes: string[][] = [];
+
+function forbidden(operation: string, violation = operation): never {
+  violationScopes.at(-1)?.push(violation);
   throw new Error(`Unexpected fixture operation: ${operation}`);
 }
 
-export function deniedApi(deny: (operation: string) => never = forbidden): DesktopApi {
+export function deniedApi(): DesktopApi {
   return {
     platform: 'isolated-fixture',
     versions: { electron: 'not-running', chrome: 'browser-fixture', node: 'not-exposed' },
     maps: {
-      loadLibrary: async () => deny('maps.loadLibrary'),
-      saveLibrary: async () => deny('maps.saveLibrary'),
-      list: async () => deny('maps.list'),
-      get: async () => deny('maps.get'),
-      save: async () => deny('legacy maps.save'),
-      delete: async () => deny('legacy maps.delete'),
-      getLinks: async () => deny('maps.getLinks'),
-      link: async () => deny('legacy maps.link'),
-      unlink: async () => deny('legacy maps.unlink'),
+      loadLibrary: async () => forbidden('maps.loadLibrary'),
+      saveLibrary: async () => forbidden('maps.saveLibrary'),
+      list: async () => forbidden('maps.list'),
+      get: async () => forbidden('maps.get'),
+      save: async () => forbidden('legacy maps.save'),
+      delete: async () => forbidden('legacy maps.delete'),
+      getLinks: async () => forbidden('maps.getLinks'),
+      link: async () => forbidden('legacy maps.link'),
+      unlink: async () => forbidden('legacy maps.unlink'),
     },
-    drafts: { load: async () => deny('drafts.load'), save: async () => deny('drafts.save') },
+    drafts: { load: async () => forbidden('drafts.load'), save: async () => forbidden('drafts.save') },
     ai: {
-      getSettings: async () => deny('ai.getSettings'),
-      updateSettings: async () => deny('ai.updateSettings'),
-      generate: async () => deny('ai.generate'),
-      cancelGeneration: async () => deny('ai.cancelGeneration'),
+      getSettings: async () => forbidden('ai.getSettings'),
+      updateSettings: async () => forbidden('ai.updateSettings'),
+      generate: async () => forbidden('ai.generate'),
+      cancelGeneration: async () => forbidden('ai.cancelGeneration'),
     },
   };
 }
@@ -61,19 +64,15 @@ export function isolateRenderer(): () => void {
   const previousFetch = window.fetch;
   const previousOpen = XMLHttpRequest.prototype.open;
   const violations: string[] = [];
-  Object.defineProperty(window, 'temivo', { configurable: true, value: deniedApi((operation) => {
-    violations.push(operation);
-    return forbidden(operation);
-  }) });
-  window.fetch = async () => {
-    violations.push('fetch');
-    return forbidden('renderer fetch');
-  };
-  XMLHttpRequest.prototype.open = () => {
-    violations.push('XMLHttpRequest');
-    forbidden('renderer XMLHttpRequest');
-  };
+  violationScopes.push(violations);
+  let closed = false;
+  Object.defineProperty(window, 'temivo', { configurable: true, value: deniedApi() });
+  window.fetch = async () => forbidden('renderer fetch', 'fetch');
+  XMLHttpRequest.prototype.open = () => forbidden('renderer XMLHttpRequest', 'XMLHttpRequest');
   return () => {
+    if (closed) return;
+    closed = true;
+    violationScopes.splice(violationScopes.indexOf(violations), 1);
     if (previousApi) Object.defineProperty(window, 'temivo', previousApi);
     else Reflect.deleteProperty(window, 'temivo');
     window.fetch = previousFetch;
