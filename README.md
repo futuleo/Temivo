@@ -95,6 +95,9 @@ Fixture provider endpoints and credential text are synthetic and never sent anyw
 Injected fake methods resolve the active violation scope when called, including denials caught
 by bridge adapters/controllers. Cleanup retires its own scope once; reused APIs do not retain
 a previous collector, and repeating a closed guard's cleanup cannot replace a newer guard.
+Out-of-order retirement keeps the active top guard installed and rebases the next scope's saved
+globals. Later cleanup restores the remaining outer guard or original globals, never a retired
+guard's wrappers.
 
 Two red-before regressions found by these tests are fixed: retrying a failed settings load now
 keeps a draft typed before retry, and native dialogs focus their intended Cancel/name control
@@ -117,7 +120,7 @@ by the console reporter but remain in `coverage-summary.json`.
 
 Counts are covered/total. Combined Node/browser V8 remapping changes desktop instrumentation
 totals, so raw count deltas are not a like-for-like measure. The passing suite contains 86 core
-and 623 desktop tests, including 24 Storybook plays and 15 trusted browser tests; tooling tests
+and 631 desktop tests, including 24 Storybook plays and 23 trusted browser tests; tooling tests
 run separately in `pnpm test`.
 
 Global floors are core **95/92/99/99** and desktop **95/90/96/97**

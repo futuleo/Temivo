@@ -27,10 +27,19 @@ export function libraryFixture(): MapLibrary {
   return linkMaps(library, { sourceMapId: 'one', sourceNodeId: 'branch', targetMapId: 'two' });
 }
 
-const violationScopes: string[][] = [];
+interface IsolationScope {
+  readonly violations: string[];
+  previous: {
+    readonly api: PropertyDescriptor | undefined;
+    readonly fetch: typeof window.fetch;
+    readonly open: typeof XMLHttpRequest.prototype.open;
+  };
+}
+
+const isolationScopes: IsolationScope[] = [];
 
 function forbidden(operation: string, violation = operation): never {
-  violationScopes.at(-1)?.push(violation);
+  isolationScopes.at(-1)?.violations.push(violation);
   throw new Error(`Unexpected fixture operation: ${operation}`);
 }
 
@@ -60,24 +69,37 @@ export function deniedApi(): DesktopApi {
 }
 
 export function isolateRenderer(): () => void {
-  const previousApi = Object.getOwnPropertyDescriptor(window, 'temivo');
-  const previousFetch = window.fetch;
-  const previousOpen = XMLHttpRequest.prototype.open;
-  const violations: string[] = [];
-  violationScopes.push(violations);
+  const scope: IsolationScope = {
+    violations: [],
+    previous: {
+      api: Object.getOwnPropertyDescriptor(window, 'temivo'),
+      fetch: window.fetch,
+      open: XMLHttpRequest.prototype.open,
+    },
+  };
+  isolationScopes.push(scope);
   let closed = false;
   Object.defineProperty(window, 'temivo', { configurable: true, value: deniedApi() });
   window.fetch = async () => forbidden('renderer fetch', 'fetch');
   XMLHttpRequest.prototype.open = () => forbidden('renderer XMLHttpRequest', 'XMLHttpRequest');
   return () => {
     if (closed) return;
+    const index = isolationScopes.indexOf(scope);
+    if (index < 0) throw new Error('The renderer isolation scope is not active.');
+    const successor = isolationScopes[index + 1];
     closed = true;
-    violationScopes.splice(violationScopes.indexOf(violations), 1);
-    if (previousApi) Object.defineProperty(window, 'temivo', previousApi);
-    else Reflect.deleteProperty(window, 'temivo');
-    window.fetch = previousFetch;
-    XMLHttpRequest.prototype.open = previousOpen;
-    if (violations.length) throw new Error(`Forbidden renderer operations: ${violations.join(', ')}`);
+    isolationScopes.splice(index, 1);
+    if (successor) {
+      // Keep the top guard installed and bypass retired wrappers when its successor closes.
+      successor.previous = scope.previous;
+    } else {
+      const previous = scope.previous;
+      if (previous.api) Object.defineProperty(window, 'temivo', previous.api);
+      else Reflect.deleteProperty(window, 'temivo');
+      window.fetch = previous.fetch;
+      XMLHttpRequest.prototype.open = previous.open;
+    }
+    if (scope.violations.length) throw new Error(`Forbidden renderer operations: ${scope.violations.join(', ')}`);
   };
 }
 
